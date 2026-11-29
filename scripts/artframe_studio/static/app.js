@@ -79,7 +79,7 @@ function setCurrent(payload) {
   deleteBtn.disabled = !payload;
   pushTargetEl.textContent = payload
     ? (payload.pushed_at
-        ? `On the frame since ${new Date(payload.pushed_at * 1000).toLocaleTimeString()} — push again to replace it.`
+        ? `Uploaded to the cloud at ${new Date(payload.pushed_at * 1000).toLocaleTimeString()} — push again to replace it.`
         : `Will push: ${payload.style_label} (${payload.id}) — exactly what the preview shows.`)
     : "Pick a result to push.";
   if (!payload) setPushStatus("");
@@ -129,8 +129,13 @@ pushBtn.addEventListener("click", async () => {
       ? `, rotated ${data.result.upload_rotate.toUpperCase()}` : ", un-rotated";
     const label = `${state.current.style_label} (${state.current.id})`;
     state.current.pushed_at = data.pushed_at;
-    setCurrent(state.current);  // refreshes the "on the frame since" line + gallery badges
-    setPushStatus(`✅ ${label} is on ${data.device_id}${dims}${how} — the panel refreshes in ~30 s.`, "ok");
+    setCurrent(state.current);  // refreshes the "pushed" line + gallery badges
+    // uploadImage only stages the JPEG in the SwitchBot cloud; the panel pulls it at its next
+    // check-in (or right after Synchroniseren in the app). Never claim the wall has changed.
+    setPushStatus(
+      `☁️ ${label} uploaded to the SwitchBot cloud${dims}${how}. The frame shows it at its next ` +
+      `check-in — if it keeps the old artwork, open SwitchBot → Album / Lokaal → Synchroniseren.`,
+      "ok");
   } catch (err) {
     setPushStatus(`⚠️ ${err.message}`, "bad");
   } finally {
@@ -178,7 +183,9 @@ async function loadHistory() {
       img.addEventListener("click", () => setCurrent(item));
 
       const badge = document.createElement("span");
-      badge.textContent = item.pushed_at ? "✅" : "";
+      badge.textContent = item.pushed_at ? "☁️" : "";
+      badge.title = item.pushed_at
+        ? "Uploaded to the SwitchBot cloud (the frame picks it up at its next check-in)" : "";
 
       const del = document.createElement("button");
       del.className = "thumb-delete";

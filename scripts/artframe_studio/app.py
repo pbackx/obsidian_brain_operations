@@ -268,9 +268,44 @@ def push(gen_id: str):
         return jsonify({"error": f"SwitchBot: {exc}"}), 502
     result = {**(result or {}), "orientation": orientation, "upload_rotate": rotate,
               "uploaded_size": pipeline.probe(upload_path)}
+    nudge = None
+    if os.environ.get("ARTFRAME_POST_PUSH_NUDGE", "").strip().lower() in ("1", "true", "yes", "on"):
+        nudge = client.nudge()
     store.mark_pushed(gen_id, result)
     return jsonify({"ok": True, "device_id": client.device_id, "result": result,
-                    "orientation": orientation, "pushed_at": time.time()})
+                    "orientation": orientation, "pushed_at": time.time(),
+                    "delivery": "cloud", "nudge": nudge})
+
+
+@app.get("/api/frame/state")
+def frame_state():
+    """The frame's cloud record plus the honest delivery caveat for the UI.
+
+    ``uploadImage`` only stages the JPEG in the SwitchBot cloud; the panel picks it up at its
+    next check-in, or immediately after *Synchroniseren* in the SwitchBot app. No OpenAPI call
+    can force that check-in (``next``/``previous`` are queued and ignored by a sleeping frame).
+    """
+    client = switchbot()
+    if client is None:
+        return jsonify({"error": "SwitchBot token/secret not configured"}), 503
+    if not client.device_id:
+        try:
+            frames = client.art_frames()
+        except SwitchBotError as exc:
+            return jsonify({"error": f"SwitchBot: {exc}"}), 502
+        if len(frames) != 1:
+            return jsonify({"error": "several or zero AI Art Frames found",
+                            "frames": frames}), 409
+        client.device_id = frames[0]["deviceId"]
+    try:
+        state = client.displayed_artwork()
+    except SwitchBotError as exc:
+        return jsonify({"error": f"SwitchBot: {exc}"}), 502
+    state.update({"ok": True, "device_id": client.device_id,
+                  "delivery": "cloud",
+                  "note": "Cloud pointer only: the panel changes at the frame's next check-in "
+                          "or after Synchroniseren in the SwitchBot app."})
+    return jsonify(state)
 
 
 @app.get("/api/frame/artwork")

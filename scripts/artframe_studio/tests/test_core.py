@@ -10,6 +10,7 @@ import sys
 import tempfile
 import os
 import unittest
+from unittest import mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -349,3 +350,40 @@ class GalleryDeleteTests(unittest.TestCase):
                 self.assertEqual(store.delete(gen_id), [])
             finally:
                 os.environ.pop("ARTFRAME_DATA_DIR", None)
+
+
+class DeliveryStateTests(unittest.TestCase):
+    """uploadImage only stages the JPEG in the cloud - the API must say so, not lie."""
+
+    URL = ("https://art-frame-eu-prod.s3.eu-central-1.amazonaws.com/abc/B0E9FE92607B/main/"
+           "main_upload_05cf3d14.jpg?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Date=20261129T013124Z&"
+           "X-Amz-Signature=deadbeef")
+
+    def test_artwork_key_strips_the_presigned_query(self):
+        self.assertEqual(artframe.artwork_key(self.URL), "main_upload_05cf3d14.jpg")
+        # the signature changes on every read, the object name does not
+        rotated = self.URL.replace("013124Z", "013130Z")
+        self.assertEqual(artframe.artwork_key(rotated), artframe.artwork_key(self.URL))
+
+    def test_artwork_key_handles_empty_and_unquery_string(self):
+        self.assertEqual(artframe.artwork_key(None), "")
+        self.assertEqual(artframe.artwork_key(""), "")
+        self.assertEqual(artframe.artwork_key("https://h/a/main_1.jpg"), "main_1.jpg")
+
+    def test_displayed_artwork_reports_cloud_pointer(self):
+        client = SwitchBotClient(TOKEN, SECRET, device_id="DEV")
+        client.status = lambda *a, **k: {"imageUrl": self.URL, "battery": 94,
+                                         "displayMode": 0, "version": "V1.0-1.2"}
+        state = client.displayed_artwork()
+        self.assertEqual(state["displayed"], "main_upload_05cf3d14.jpg")
+        self.assertEqual(state["battery"], 94)
+        self.assertEqual(state["display_mode"], 0)
+
+    def test_nudge_cycles_next_then_previous(self):
+        client = SwitchBotClient(TOKEN, SECRET, device_id="DEV")
+        sent = []
+        client.command = lambda cmd, device_id=None, parameter="default": sent.append(cmd) or {}
+        with mock.patch.object(artframe.time, "sleep", lambda *_: None):
+            out = client.nudge()
+        self.assertEqual(sent, ["next", "previous"])
+        self.assertEqual(set(out), {"next", "previous"})

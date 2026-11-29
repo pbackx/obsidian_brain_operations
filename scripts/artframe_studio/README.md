@@ -104,6 +104,48 @@ The UI now reports push/deletion feedback inside the **Result** panel (where the
 instead of the Generate panel, and the *Frame artwork (upright)* tab shows exactly the
 composition that gets pushed.
 
+### Delivery: `uploadImage` only stages the JPEG in the cloud (2026-11-29)
+
+A push is **not** a wall update. `POST /api/push/<id>` uploads the composition to SwitchBot's
+cloud, which immediately moves the frame's *cloud* pointer (`status.imageUrl` →
+`main_<id>.jpg`), but the panel itself only changes when the frame checks in — and the frame is
+a battery-powered E Ink device that sleeps in static mode.
+
+```
+Studio ──uploadImage(base64)──▶ SwitchBot cloud ──(frame check-in)──▶ panel
+                                      │
+                                      └── app "Synchroniseren" (BLE poke) = instant
+```
+
+Evidence (2026-11-29, live on `B0E9FE92607B`):
+
+* a push returns `statusCode 100` and `status.imageUrl` flips to a new `main_*.jpg` within 5 s,
+  while the wall keeps the old artwork for hours;
+* `next` / `previous` return `{}` in 0.1 s and change nothing — cloud commands are queued and a
+  sleeping frame ignores them;
+* the app's album shows the new artwork with a clock/upload badge until you press
+  *Synchroniseren*; the same badge is reported by other OpenAPI users, and eink-hub documents
+  the same limitation ("the hub can't wake the frame or make it check in sooner").
+
+The firmware reaches the panel over its own MQTT/BLE path (`/link_to_req_pic`, `PIC_RequestTask`,
+"HTTPS download pic DATA timeout"), which the OpenAPI v1.1 does not expose. There is **no**
+API-only way to force the check-in today.
+
+What the Studio does about it:
+
+* `GET /api/frame/state` returns the cloud pointer (`displayed`), battery, display mode and an
+  explicit `delivery: "cloud"` caveat — compare object names, never `imageUrl` strings (the
+  presigned query string changes on every read).
+* The UI says *"uploaded to the SwitchBot cloud — the frame shows it at its next check-in"* and
+  no longer claims the panel already refreshed; pushed thumbnails are badged ☁️, not ✅.
+* `ARTFRAME_POST_PUSH_NUDGE=1` (off by default) sends `next` + `previous` after an upload. It is
+  harmless but unverifiable while the frame sleeps, so it stays opt-in.
+
+Practical workaround for now: push from the Studio, then one tap on *Synchroniseren* in the
+SwitchBot app (Album → Lokaal). Automating that tap needs Bluetooth (pySwitchbot exposes
+`COMMAND_SET_IMAGE = "570F7A02{index}"`), i.e. a BLE-capable host within radio range of the
+frame — CT 110 has no radio.
+
 ## Home Assistant integration
 
 Add REST commands and a dashboard button (no custom component needed):
@@ -131,8 +173,8 @@ See the task dossier for the full YAML.
   `ARTFRAME_EVICT_FULL=1` (default) then issues `deleteImage oldest` and retries, because the
   frame has no self-cleaning. The currently displayed image is never deleted by that selector.
 
-* `next`/`previous` are documented; the frame keeps a small local image list, so pushing a new
-  image effectively replaces the displayed artwork.
+* `next`/`previous` are documented, but on a sleeping (static-mode) frame they are queued and
+  have no visible effect; see *Delivery* above.
 * E Ink Spectra 6 palette values in `SPECTRA6` are approximations — tune them after a visual
   test on the panel (they only affect the preview JPEG that is uploaded).
 * The 3:4 geometry defaults to the 13.3" model; set `FRAME_WIDTH`/`FRAME_HEIGHT` for 7.3"/31.5".

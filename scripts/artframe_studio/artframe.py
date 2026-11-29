@@ -255,6 +255,15 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
+def artwork_key(url: str | None) -> str:
+    """Cloud object name of the artwork behind a frame ``imageUrl``.
+
+    ``imageUrl`` is a presigned S3 URL (``.../main/main_upload_05cf3d14.jpg?X-Amz-...``), so the
+    signature changes on every read while the object name stays stable. Compare keys, never URLs.
+    """
+    return (url or "").split("?")[0].rstrip("/").rsplit("/", 1)[-1]
+
+
 def rotation_filter(rotate: str) -> str:
     """ffmpeg filter fragment that maps the composed artwork onto the panel buffer."""
     rotate = (rotate or "none").lower()
@@ -554,6 +563,35 @@ class SwitchBotClient:
         return self._request("POST", f"/devices/{device_id or self.device_id}/commands",
                              {"command": command, "parameter": parameter,
                               "commandType": "command"})
+
+    def displayed_artwork(self, device_id: str | None = None) -> dict[str, Any]:
+        """What the cloud records as the frame's current artwork (``main_*.jpg``).
+
+        This is the cloud's pointer, not a wall sensor: ``uploadImage`` moves it immediately,
+        while the panel itself only changes once the frame checks in (see README, "Delivery").
+        """
+        status = self.status(device_id)
+        return {"displayed": artwork_key(status.get("imageUrl")),
+                "image_url": status.get("imageUrl"),
+                "battery": status.get("battery"),
+                "display_mode": status.get("displayMode"),
+                "version": status.get("version")}
+
+    def nudge(self, device_id: str | None = None) -> dict[str, Any]:
+        """Best-effort poke of the panel: ``next`` followed by ``previous``.
+
+        Both commands return ``{}`` immediately and are only queued in the cloud; on a sleeping
+        (static-mode) frame they do nothing, which is exactly the problem ``uploadImage`` has as
+        well. Kept behind ``ARTFRAME_POST_PUSH_NUDGE`` because it cannot be verified remotely.
+        """
+        out: dict[str, Any] = {}
+        for cmd in ("next", "previous"):
+            try:
+                out[cmd] = self.command(cmd, device_id)
+            except SwitchBotError as exc:  # pragma: no cover - network failure path
+                out[cmd] = {"error": str(exc)}
+            time.sleep(2)
+        return out
 
 
 # --------------------------------------------------------------------------------------
