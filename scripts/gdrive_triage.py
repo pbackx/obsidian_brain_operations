@@ -100,69 +100,79 @@ _AUTH_GOOGLE_URL: Optional[str] = None
 # DATABASE LAYER
 # ----------------------------------------------------------------------
 
+_DB_INIT_LOCK = threading.Lock()
+_INITIALIZED_DBS: set = set()
+
+
 def get_db(db_path: str = DEFAULT_DB_PATH) -> sqlite3.Connection:
     os.makedirs(os.path.dirname(db_path), exist_ok=True)
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=15.0)
     conn.row_factory = sqlite3.Row
-    with conn:
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS items (
-                id TEXT PRIMARY KEY,
-                path TEXT NOT NULL,
-                name TEXT NOT NULL,
-                folder TEXT NOT NULL,
-                top_folder TEXT NOT NULL DEFAULT 'root',
-                is_dir INTEGER NOT NULL DEFAULT 0,
-                mime_type TEXT,
-                size INTEGER DEFAULT -1,
-                mod_time TEXT,
-                category TEXT,
-                triage_status TEXT DEFAULT 'pending',
-                target_path TEXT,
-                notes TEXT,
-                drive_deleted INTEGER NOT NULL DEFAULT 0,
-                owned_by_me INTEGER NOT NULL DEFAULT 1,
-                owner_email TEXT,
-                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )
-        """)
-        cols = [r["name"] for r in conn.execute("PRAGMA table_info(items)").fetchall()]
-        if "drive_deleted" not in cols:
-            conn.execute("ALTER TABLE items ADD COLUMN drive_deleted INTEGER NOT NULL DEFAULT 0")
-        if "top_folder" not in cols:
-            conn.execute("ALTER TABLE items ADD COLUMN top_folder TEXT NOT NULL DEFAULT 'root'")
-        if "owned_by_me" not in cols:
-            conn.execute("ALTER TABLE items ADD COLUMN owned_by_me INTEGER NOT NULL DEFAULT 1")
-        if "owner_email" not in cols:
-            conn.execute("ALTER TABLE items ADD COLUMN owner_email TEXT")
+    conn.execute("PRAGMA busy_timeout = 5000")
+    if db_path not in _INITIALIZED_DBS:
+        with _DB_INIT_LOCK:
+            if db_path not in _INITIALIZED_DBS:
+                conn.execute("PRAGMA journal_mode = WAL")
+                with conn:
+                    conn.execute("""
+                        CREATE TABLE IF NOT EXISTS items (
+                            id TEXT PRIMARY KEY,
+                            path TEXT NOT NULL,
+                            name TEXT NOT NULL,
+                            folder TEXT NOT NULL,
+                            top_folder TEXT NOT NULL DEFAULT 'root',
+                            is_dir INTEGER NOT NULL DEFAULT 0,
+                            mime_type TEXT,
+                            size INTEGER DEFAULT -1,
+                            mod_time TEXT,
+                            category TEXT,
+                            triage_status TEXT DEFAULT 'pending',
+                            target_path TEXT,
+                            notes TEXT,
+                            drive_deleted INTEGER NOT NULL DEFAULT 0,
+                            owned_by_me INTEGER NOT NULL DEFAULT 1,
+                            owner_email TEXT,
+                            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                        )
+                    """)
+                    cols = [r["name"] for r in conn.execute("PRAGMA table_info(items)").fetchall()]
+                    if "drive_deleted" not in cols:
+                        conn.execute("ALTER TABLE items ADD COLUMN drive_deleted INTEGER NOT NULL DEFAULT 0")
+                    if "top_folder" not in cols:
+                        conn.execute("ALTER TABLE items ADD COLUMN top_folder TEXT NOT NULL DEFAULT 'root'")
+                    if "owned_by_me" not in cols:
+                        conn.execute("ALTER TABLE items ADD COLUMN owned_by_me INTEGER NOT NULL DEFAULT 1")
+                    if "owner_email" not in cols:
+                        conn.execute("ALTER TABLE items ADD COLUMN owner_email TEXT")
 
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_folder ON items(folder)")
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_top_folder ON items(top_folder)")
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_category ON items(category)")
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_status ON items(triage_status)")
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_name ON items(name)")
+                    conn.execute("CREATE INDEX IF NOT EXISTS idx_folder ON items(folder)")
+                    conn.execute("CREATE INDEX IF NOT EXISTS idx_top_folder ON items(top_folder)")
+                    conn.execute("CREATE INDEX IF NOT EXISTS idx_category ON items(category)")
+                    conn.execute("CREATE INDEX IF NOT EXISTS idx_status ON items(triage_status)")
+                    conn.execute("CREATE INDEX IF NOT EXISTS idx_name ON items(name)")
 
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS drive_folders (
-                id TEXT PRIMARY KEY,
-                name TEXT NOT NULL,
-                parent_id TEXT,
-                full_path TEXT,
-                owned_by_me INTEGER DEFAULT 1,
-                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )
-        """)
+                    conn.execute("""
+                        CREATE TABLE IF NOT EXISTS drive_folders (
+                            id TEXT PRIMARY KEY,
+                            name TEXT NOT NULL,
+                            parent_id TEXT,
+                            full_path TEXT,
+                            owned_by_me INTEGER DEFAULT 1,
+                            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                        )
+                    """)
 
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS folders (
-                name TEXT PRIMARY KEY,
-                last_scanned TIMESTAMP,
-                item_count INTEGER DEFAULT 0
-            )
-        """)
+                    conn.execute("""
+                        CREATE TABLE IF NOT EXISTS folders (
+                            name TEXT PRIMARY KEY,
+                            last_scanned TIMESTAMP,
+                            item_count INTEGER DEFAULT 0
+                        )
+                    """)
 
-        # Strictly keep only user-owned Google-native documents (size = -1, is_dir = 0, owned_by_me = 1)
-        conn.execute("DELETE FROM items WHERE size != -1 OR is_dir != 0 OR owned_by_me = 0")
+                    # Strictly keep only user-owned Google-native documents (size = -1, is_dir = 0, owned_by_me = 1)
+                    conn.execute("DELETE FROM items WHERE size != -1 OR is_dir != 0 OR owned_by_me = 0")
+                _INITIALIZED_DBS.add(db_path)
     return conn
 
 
@@ -205,12 +215,18 @@ def refresh_access_token(force: bool = False) -> str:
         expiry_ts = _parse_iso_expiry(tok_data.get("expiry", ""))
         if force or not tok_data.get("access_token") or now >= (expiry_ts - 180):
             # Trigger rclone token refresh so rclone updates ~/.config/rclone/rclone.conf
-            subprocess.run(
-                ["rclone", "--bind", "0.0.0.0", "about", f"{RCLONE_SECTION}:"],
-                capture_output=True,
-                text=True,
-                timeout=20,
-            )
+            for refresh_attempt in range(2):
+                try:
+                    subprocess.run(
+                        ["rclone", "--bind", "0.0.0.0", "about", f"{RCLONE_SECTION}:"],
+                        capture_output=True,
+                        text=True,
+                        timeout=60,
+                    )
+                    break
+                except subprocess.TimeoutExpired:
+                    if refresh_attempt == 1:
+                        print("Warning: rclone about timed out after 60s during OAuth token refresh", file=sys.stderr)
             _, tok_data = _read_rclone_token_config()
             expiry_ts = _parse_iso_expiry(tok_data.get("expiry", ""))
 
@@ -1859,13 +1875,21 @@ HTML_TEMPLATE = r"""<!doctype html>
 """
 
 
+class ReusableThreadingHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
 class TriageHandler(BaseHTTPRequestHandler):
     db_path: str = DEFAULT_DB_PATH
 
     def do_HEAD(self):
-        self.send_response(200)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
-        self.end_headers()
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
     def send_json(self, data: Any, code: int = 200):
         body = json.dumps(data).encode("utf-8")
@@ -1875,7 +1899,7 @@ class TriageHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
-        except BrokenPipeError:
+        except (BrokenPipeError, ConnectionResetError):
             pass
 
     def send_html(self, content: str, code: int = 200):
@@ -1886,7 +1910,7 @@ class TriageHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
-        except BrokenPipeError:
+        except (BrokenPipeError, ConnectionResetError):
             pass
 
     def do_GET(self):
@@ -2007,7 +2031,7 @@ class TriageHandler(BaseHTTPRequestHandler):
 def serve(port: int = DEFAULT_PORT, db_path: str = DEFAULT_DB_PATH):
     get_db(db_path)
     TriageHandler.db_path = db_path
-    server = ThreadingHTTPServer(("0.0.0.0", port), TriageHandler)
+    server = ReusableThreadingHTTPServer(("0.0.0.0", port), TriageHandler)
     print(f"Google Drive Triage UI (Direct Drive API v3) serving on http://0.0.0.0:{port} (Collabora: {COLLABORA_WEB_URL}, DB: {db_path})")
     try:
         server.serve_forever()
