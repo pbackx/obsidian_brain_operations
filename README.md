@@ -372,6 +372,25 @@ Supported providers: `mailerlite`, `listmonk`, `buttondown`, `kit`. Obsidian syn
 
 ---
 
+## Outbound ArchiveBox Link-Rot Backup (`scripts/archivebox_sync.py`)
+
+Passively scans Markdown notes across your Obsidian vault (ordered newest-modified first), strips code blocks and private/placeholder URLs, and pushes newly discovered external links to a self-hosted **ArchiveBox (`v0.9+`)** instance via `POST /api/v1/cli/add`:
+
+- **Git Repository Auto-Cloning:** Deep links inside GitHub/GitLab/Codeberg repositories (`/blob/...`, `/issues/...`, `/wiki/...`) preserve both the linked web page snapshot and automatically emit the canonical repository root (`https://github.com/<owner>/<repo>`) so ArchiveBox's `git` plugin clones the source code.
+- **Safe YouTube Handling:** Canonicalizes `youtu.be` and `?si=...` share links, backs up single YouTube videos via `yt-dlp` (`<=1080p` MP4), and restricts `@channel` / `playlist` index links to page-only snapshots so channels never trigger multi-hundred-video downloads.
+- **Incremental Nightly Drip-Feed:** Tracks synced URLs in `logs/archivebox_synced_urls.json` and runs automatically in Step `1c` of `run_nightly.sh` when `ARCHIVEBOX_ENABLED="true"` (`ARCHIVEBOX_BATCH_LIMIT=100` per night).
+
+```bash
+# Dry-run scan of vault links by type (web, git-repo, youtube-video, youtube-collection)
+python3 scripts/archivebox_sync.py scan --vault "$HOME/vault_sync/ObsidianVault" --json
+
+# Sync next batch of newly discovered links to ArchiveBox
+ARCHIVEBOX_URL="http://archivebox.example:5797" ARCHIVEBOX_API_KEY="..." \
+  python3 scripts/archivebox_sync.py sync --vault "$HOME/vault_sync/ObsidianVault" --limit 100
+```
+
+---
+
 ## Repository Structure
 
 ```
@@ -384,6 +403,7 @@ brain_operations/
 │   ├── settings.env.example         # Template configuration file
 │   └── settings.env                 # (Ignored) Your local environment settings
 ├── scripts/
+│   ├── archivebox_sync.py           # Outbound Obsidian vault -> ArchiveBox link-rot sync
 │   ├── check_models.sh              # Antigravity CLI model entitlement monitor
 │   ├── check_quota.py               # Zero-token quota inspector & automatic model router
 │   ├── freewrite_ingest.py          # Freewrite Postbox (.txt/.md/.docx) -> Vault ingester
@@ -395,6 +415,7 @@ brain_operations/
 │   ├── Task.md                      # Starter template for 1-file-per-task notes
 │   └── Tasks.base                   # Obsidian 1.14+ Base with Kanban & Table views
 ├── tests/
+│   ├── test_archivebox_sync.py      # Unit tests for ArchiveBox vault scanner & sync
 │   ├── test_newsletter_tool.py      # Unit tests for the Markdown -> e-mail renderer
 │   └── test_vault_and_freewrite.py  # Unit tests for vault_tool.py and freewrite_ingest.py
 ├── logs/                            # (Ignored) Timestamped execution logs

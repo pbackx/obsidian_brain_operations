@@ -65,6 +65,13 @@ FREEWRITE_VAULT_SUBDIR="${FREEWRITE_VAULT_SUBDIR:-Freewrite}"
 FREEWRITE_FOLDERS="${FREEWRITE_FOLDERS:-}"
 FREEWRITE_AI_FOLDERS="${FREEWRITE_AI_FOLDERS:-}"
 
+# Optional ArchiveBox outbound vault link backup settings
+ARCHIVEBOX_ENABLED="${ARCHIVEBOX_ENABLED:-false}"
+ARCHIVEBOX_URL="${ARCHIVEBOX_URL:-}"
+ARCHIVEBOX_API_KEY="${ARCHIVEBOX_API_KEY:-}"
+ARCHIVEBOX_BATCH_LIMIT="${ARCHIVEBOX_BATCH_LIMIT:-100}"
+ARCHIVEBOX_PROXMOX_VMID="${ARCHIVEBOX_PROXMOX_VMID:-}"
+
 LOG_DIR="$BASE_DIR/logs"
 mkdir -p "$LOG_DIR"
 TIMESTAMP="$(date +"%Y-%m-%d_%H%M%S")"
@@ -149,6 +156,25 @@ if [[ "${FREEWRITE_ENABLED,,}" == "true" ]]; then
         }
     else
         echo "WARNING: FREEWRITE_ENABLED is true, but source directory not found: $FREEWRITE_SOURCE_DIR"
+    fi
+fi
+
+# ------------------------------------------------------------------------------
+# Step 1c: Optional Outbound Obsidian Vault -> ArchiveBox Link Backup
+# ------------------------------------------------------------------------------
+if [[ "${ARCHIVEBOX_ENABLED,,}" == "true" ]]; then
+    echo "[1c/4] Syncing newly discovered Obsidian vault links to ArchiveBox..."
+    if [[ -n "$ARCHIVEBOX_URL" && -n "$ARCHIVEBOX_API_KEY" ]]; then
+        python3 "$SCRIPT_DIR/archivebox_sync.py" sync \
+            --vault "$VAULT_LOCAL" \
+            --url "$ARCHIVEBOX_URL" \
+            --api-key "$ARCHIVEBOX_API_KEY" \
+            --limit "$ARCHIVEBOX_BATCH_LIMIT" \
+            ${ARCHIVEBOX_PROXMOX_VMID:+--proxmox-vmid "$ARCHIVEBOX_PROXMOX_VMID"} || {
+            echo "WARNING: ArchiveBox vault link sync encountered an error."
+        }
+    else
+        echo "WARNING: ARCHIVEBOX_ENABLED is true, but ARCHIVEBOX_URL or ARCHIVEBOX_API_KEY is missing."
     fi
 fi
 
