@@ -251,15 +251,16 @@ def select_model(
                 ),
             }
 
-    # Ultimate fallback if everything is below threshold
-    non_excluded_fallbacks = [m for m in fallback_models if m not in excluded_set]
-    last_resort = non_excluded_fallbacks[-1] if non_excluded_fallbacks else primary_model
+    # Ultimate fallback if everything is below threshold -> report EXHAUSTED so caller stops cleanly
     return {
-        "selected_model": last_resort,
-        "tier_status": "exhausted-last-resort",
-        "group": group_for_model(last_resort),
+        "selected_model": "",
+        "tier_status": "exhausted",
+        "group": None,
         "effective_remaining_pct": 0.0,
-        "reason": "All configured quota buckets are below reserve thresholds; using last-resort model.",
+        "reason": (
+            f"All configured quota buckets are exhausted (below {fallback_min_pct:.0f}% minimum); "
+            f"no eligible model available."
+        ),
     }
 
 
@@ -301,7 +302,7 @@ def main() -> int:
     fallback_min_pct = float(get_setting("FALLBACK_MIN_PCT", "5", file_env))
     fallback_models_str = get_setting(
         "FALLBACK_MODELS",
-        "claude-opus-5-5-high,claude-sonnet-5-5-high,gemini-4-hydrogen-medium,gemini-3.8-flash-medium",
+        "claude-opus-5-5-high,claude-sonnet-5-5-high,gemini-4-hydrogen-medium,gemini-4-hydrogen-low",
         file_env,
     )
     fallback_models = [m.strip() for m in fallback_models_str.split(",") if m.strip()]
@@ -335,7 +336,7 @@ def main() -> int:
         return 1
 
     if args.select_model:
-        print(decision["selected_model"])
+        print(decision["selected_model"] or "EXHAUSTED")
         return 0
 
     now_str = datetime.datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
@@ -407,7 +408,8 @@ def main() -> int:
             f" Gemini Step-Down:   < {gemini_stepdown_below_pct:.0f}% -> {gemini_stepdown_model}"
         )
     print(f" Fallback Chain:     {', '.join(fallback_models)} (Min: {fallback_min_pct:.0f}%)")
-    print(f" Selected Model:     {decision['selected_model']} [{decision['tier_status']}]")
+    selected_label = decision["selected_model"] or "NONE (EXHAUSTED)"
+    print(f" Selected Model:     {selected_label} [{decision['tier_status']}]")
     print(f" Routing Reason:     {decision['reason']}")
     print("=" * 78)
     return 0

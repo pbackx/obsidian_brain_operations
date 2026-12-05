@@ -54,7 +54,7 @@ PRIMARY_MODEL="${PRIMARY_MODEL:-gemini-4-carbon-medium}"
 GEMINI_STEPDOWN_BELOW_PCT="${GEMINI_STEPDOWN_BELOW_PCT:-${ARGON_MEDIUM_BELOW_PCT:-0}}"
 GEMINI_STEPDOWN_MODEL="${GEMINI_STEPDOWN_MODEL:-gemini-4-hydrogen-medium}"
 GEMINI_RESERVE_PCT="${GEMINI_RESERVE_PCT:-${ARGON_RESERVE_PCT:-20}}"
-FALLBACK_MODELS="${FALLBACK_MODELS:-claude-opus-5-5-high,claude-sonnet-5-5-high,gemini-4-hydrogen-medium,gemini-3.8-flash-medium}"
+FALLBACK_MODELS="${FALLBACK_MODELS:-claude-opus-5-5-high,claude-sonnet-5-5-high,gemini-4-hydrogen-medium,gemini-4-hydrogen-low}"
 FALLBACK_MIN_PCT="${FALLBACK_MIN_PCT:-5}"
 
 # Optional Freewrite Postbox (Google Drive / NAS) ingestion settings
@@ -326,6 +326,13 @@ for ((i=1; i<=MAX_TASKS; i++)); do
         # Keep existing agy quota-aware model resolution logic
         if [[ "${QUOTA_AUTO_DOWNGRADE,,}" == "true" && -f "$SCRIPT_DIR/check_quota.py" ]]; then
             SELECTED_MODEL=$(python3 "$SCRIPT_DIR/check_quota.py" --select-model 2>/dev/null || echo "")
+            if [[ "$SELECTED_MODEL" == "EXHAUSTED" ]]; then
+                echo "------------------------------------------------------------"
+                echo " All configured Antigravity quota pools are exhausted (below ${FALLBACK_MIN_PCT}%)."
+                echo " Stopping nightly loop cleanly so pending tasks remain queued for the next reset."
+                echo "------------------------------------------------------------"
+                break
+            fi
             if [[ -n "$SELECTED_MODEL" ]]; then
                 # Model slugs in agy (e.g. gemini-4-carbon-medium, claude-opus-5-5-high, gemini-4-hydrogen-medium)
                 # already encode their effort level; passing --model sets both model and effort cleanly.
@@ -484,7 +491,10 @@ if last_err:
             # rather than a full task timeout), attempt one automatic fallback retry on the next model bucket.
             if [[ "${QUOTA_AUTO_DOWNGRADE,,}" == "true" && -n "$SELECTED_MODEL" ]] && (( TASK_DURATION < CURRENT_TASK_TIMEOUT - 30 )); then
                 RETRY_MODEL=$(python3 "$SCRIPT_DIR/check_quota.py" --select-model --exclude-models "$SELECTED_MODEL" 2>/dev/null || echo "")
-                if [[ -n "$RETRY_MODEL" && "$RETRY_MODEL" != "$SELECTED_MODEL" ]]; then
+                if [[ "$RETRY_MODEL" == "EXHAUSTED" || -z "$RETRY_MODEL" ]]; then
+                    echo ">>> [Task $i/$MAX_TASKS] All remaining quota pools are exhausted; stopping nightly task loop cleanly."
+                    break
+                elif [[ "$RETRY_MODEL" != "$SELECTED_MODEL" ]]; then
                     echo ">>> [Task $i/$MAX_TASKS] Retrying automatically with fallback model: $RETRY_MODEL"
                     RETRY_START=$(date +%s)
                     if agy -p "$TASK_PROMPT" \
