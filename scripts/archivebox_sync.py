@@ -14,6 +14,8 @@ Features:
   (page snapshot only, preventing accidental multi-hundred-video channel downloads).
 - Maintains an incremental local state ledger (`logs/archivebox_synced_urls.json`) and pushes new batches to
   ArchiveBox's v1 REST API (`POST /api/v1/cli/add`, `bg=True`).
+- Never deletes snapshots; instead reconciles removed vault links by adding the `obsidian-removed` tag in
+  ArchiveBox (and removing that tag again if a previously removed URL reappears in Obsidian).
 """
 
 from __future__ import annotations
@@ -139,6 +141,8 @@ URL_CANDIDATE_RE = re.compile(r"https?://[^\s<>\"'`\[\]]+")
 
 # Plugins used when snapshotting a YouTube channel/playlist overview page without downloading every video
 PAGE_ONLY_PLUGINS = "title,favicon,headers,singlefile,pdf,screenshot,dom,readability"
+REMOVED_TAG = "obsidian-removed"
+SAFETY_MIN_SYNCED_FOR_FULL_WIPE_GUARD = 20
 
 
 def strip_code_blocks(markdown_text: str) -> str:
@@ -472,6 +476,103 @@ def submit_archivebox_add(
         return json.loads(resp.read().decode("utf-8"))
 
 
+def fetch_snapshots_by_url(
+    base_url: str,
+    api_key: str,
+    url: str,
+    timeout: int = 30,
+) -> List[Dict[str, Any]]:
+    """
+    Looks up existing ArchiveBox snapshots matching `url` via GET /api/v1/core/snapshots.
+    Falls back to toggling a trailing slash only when an exact lookup returns nothing.
+    """
+    base = base_url.rstrip("/")
+
+    def _query(candidate_url: str) -> List[Dict[str, Any]]:
+        qs = urllib.parse.urlencode({"url": candidate_url, "limit": 50})
+        endpoint = f"{base}/api/v1/core/snapshots?{qs}"
+        req = urllib.request.Request(
+            endpoint,
+            method="GET",
+            headers={
+                "Accept": "application/json",
+                "X-ArchiveBox-API-Key": api_key,
+            },
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        items = data.get("items", []) if isinstance(data, dict) else []
+        return [it for it in items if isinstance(it, dict) and it.get("url") == candidate_url]
+
+    matches = _query(url)
+    if matches:
+        return matches
+
+    alt_url = url.rstrip("/") if url.endswith("/") else f"{url}/"
+    if alt_url != url:
+        return _query(alt_url)
+    return []
+
+
+def update_snapshot_tag(
+    base_url: str,
+    api_key: str,
+    snapshot_id: str,
+    tag_name: str,
+    action: str,
+    timeout: int = 30,
+) -> Dict[str, Any]:
+    """
+    Adds or removes `tag_name` on `snapshot_id` using ArchiveBox REST API v1.
+    `action` must be 'add' or 'remove'. Removing a tag that does not exist (HTTP 404)
+    is treated as an idempotent no-op.
+    """
+    if action == "add":
+        path = "/api/v1/core/tags/add-to-snapshot/"
+    elif action == "remove":
+        path = "/api/v1/core/tags/remove-from-snapshot/"
+    else:
+        raise ValueError(f"Unsupported tag action: {action!r}")
+
+    endpoint = f"{base_url.rstrip('/')}{path}"
+    body = json.dumps({"snapshot_id": snapshot_id, "tag_name": tag_name}).encode("utf-8")
+    req = urllib.request.Request(
+        endpoint,
+        data=body,
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "X-ArchiveBox-API-Key": api_key,
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as err:
+        if action == "remove" and err.code == 404:
+            return {"success": True, "already_absent": True, "tag_name": tag_name}
+        raise
+
+
+def _has_any_markdown_files(
+    vault_dir: Path,
+    exclude_dirs: Optional[Set[str]] = None,
+    exclude_prefixes: Iterable[str] = DEFAULT_EXCLUDE_PREFIXES,
+) -> bool:
+    excl_dirs = exclude_dirs if exclude_dirs is not None else DEFAULT_EXCLUDE_DIRS
+    prefixes = tuple(exclude_prefixes)
+    for path in vault_dir.rglob("*.md"):
+        rel = path.relative_to(vault_dir).as_posix()
+        parts = rel.split("/")
+        if any(part in excl_dirs for part in parts[:-1]):
+            continue
+        if prefixes and rel.startswith(prefixes):
+            continue
+        return True
+    return False
+
+
 def run_sync(
     vault_dir: Path,
     state_file: Path,
@@ -481,13 +582,44 @@ def run_sync(
     chunk_size: int = 25,
     dry_run: bool = False,
     proxmox_vmid: Optional[int] = None,
+    tag_removed: bool = True,
+    removed_tag: str = REMOVED_TAG,
 ) -> Dict[str, Any]:
     all_records = scan_vault_links(vault_dir)
+    current_urls = {rec["url"] for rec in all_records}
     state = load_state(state_file)
     synced_map: Dict[str, Any] = state.setdefault("urls", {})
 
     pending = [rec for rec in all_records if rec["url"] not in synced_map]
     selected = pending[:limit] if limit and limit > 0 else pending
+
+    # Detect previously synced URLs removed from the vault (or restored back into it)
+    removed_sync_skipped_reason: Optional[str] = None
+    to_mark_removed: List[str] = []
+    to_restore: List[str] = []
+    removed_total_count = 0
+
+    if tag_removed and synced_map:
+        all_missing_urls = [u for u in synced_map if u not in current_urls]
+        removed_total_count = len(all_missing_urls)
+
+        # Safety guard: avoid mass-tagging everything as removed if the vault sync is empty/broken
+        if all_missing_urls and not _has_any_markdown_files(vault_dir):
+            removed_sync_skipped_reason = "empty_vault_no_markdown_files"
+        elif (
+            len(synced_map) >= SAFETY_MIN_SYNCED_FOR_FULL_WIPE_GUARD
+            and len(all_records) == 0
+        ):
+            removed_sync_skipped_reason = "safety_guard_all_urls_missing"
+        else:
+            for url in sorted(all_missing_urls):
+                entry = synced_map.get(url) or {}
+                if not entry.get("removed_at"):
+                    to_mark_removed.append(url)
+            for url in sorted(current_urls):
+                entry = synced_map.get(url)
+                if isinstance(entry, dict) and entry.get("removed_at"):
+                    to_restore.append(url)
 
     summary: Dict[str, Any] = {
         "total_discovered": len(all_records),
@@ -498,59 +630,138 @@ def run_sync(
         "remaining_after_run": max(0, len(pending) - len(selected)),
         "by_kind": defaultdict(int),
         "crawls": [],
+        "removed_tag": removed_tag,
+        "removed_total_count": removed_total_count,
+        "removed_pending_count": len(to_mark_removed),
+        "restored_pending_count": len(to_restore),
+        "removed_tagged_count": 0,
+        "restored_untagged_count": 0,
+        "removed_not_found_count": 0,
+        "tag_errors": [],
     }
+    if removed_sync_skipped_reason:
+        summary["removed_sync_skipped_reason"] = removed_sync_skipped_reason
+
     for rec in selected:
         summary["by_kind"][rec["kind"]] += 1
     summary["by_kind"] = dict(summary["by_kind"])
 
-    if dry_run or not selected:
+    has_work = bool(selected or to_mark_removed or to_restore)
+    if dry_run or not has_work:
         return summary
 
     target_base_url = resolve_reachable_base_url(base_url, proxmox_vmid=proxmox_vmid)
     summary["resolved_base_url"] = target_base_url
-
-    # Group selected items by (plugins_profile, primary_folder_tag) so tags & extractor settings stay accurate
-    groups: Dict[Tuple[str, Tuple[str, ...]], List[Dict[str, Any]]] = defaultdict(list)
-    for rec in selected:
-        plugins = PAGE_ONLY_PLUGINS if rec["kind"] == "youtube-collection" else ""
-        tag_tuple = tuple(rec["tags"])
-        groups[(plugins, tag_tuple)].append(rec)
-
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
-    for (plugins, tag_tuple), items in groups.items():
-        for idx in range(0, len(items), chunk_size):
-            chunk = items[idx : idx + chunk_size]
-            urls = [it["url"] for it in chunk]
-            resp = submit_archivebox_add(
-                base_url=target_base_url,
-                api_key=api_key,
-                urls=urls,
-                tags=list(tag_tuple),
-                plugins=plugins,
-            )
-            if not resp.get("success", False):
-                raise RuntimeError(f"ArchiveBox API reported error: {resp.get('errors')}")
-            res_info = resp.get("result") or {}
-            crawl_id = res_info.get("crawl_id", "")
-            summary["crawls"].append(
-                {
-                    "crawl_id": crawl_id,
-                    "urls": len(urls),
-                    "tags": list(tag_tuple),
-                    "plugins": plugins or "default",
-                }
-            )
-            for it in chunk:
-                synced_map[it["url"]] = {
-                    "queued_at": now_iso,
-                    "crawl_id": crawl_id,
-                    "kind": it["kind"],
-                    "tags": it["tags"],
-                    "source_note": it["source_note"],
-                }
-            summary["queued_count"] += len(urls)
-            save_state(state_file, state)
+    # 1. Queue newly discovered URLs (grouped by plugin profile & tags)
+    if selected:
+        groups: Dict[Tuple[str, Tuple[str, ...]], List[Dict[str, Any]]] = defaultdict(list)
+        for rec in selected:
+            plugins = PAGE_ONLY_PLUGINS if rec["kind"] == "youtube-collection" else ""
+            tag_tuple = tuple(rec["tags"])
+            groups[(plugins, tag_tuple)].append(rec)
+
+        for (plugins, tag_tuple), items in groups.items():
+            for idx in range(0, len(items), chunk_size):
+                chunk = items[idx : idx + chunk_size]
+                urls = [it["url"] for it in chunk]
+                resp = submit_archivebox_add(
+                    base_url=target_base_url,
+                    api_key=api_key,
+                    urls=urls,
+                    tags=list(tag_tuple),
+                    plugins=plugins,
+                )
+                if not resp.get("success", False):
+                    raise RuntimeError(f"ArchiveBox API reported error: {resp.get('errors')}")
+                res_info = resp.get("result") or {}
+                crawl_id = res_info.get("crawl_id", "")
+                summary["crawls"].append(
+                    {
+                        "crawl_id": crawl_id,
+                        "urls": len(urls),
+                        "tags": list(tag_tuple),
+                        "plugins": plugins or "default",
+                    }
+                )
+                for it in chunk:
+                    synced_map[it["url"]] = {
+                        "queued_at": now_iso,
+                        "crawl_id": crawl_id,
+                        "kind": it["kind"],
+                        "tags": it["tags"],
+                        "source_note": it["source_note"],
+                    }
+                summary["queued_count"] += len(urls)
+                save_state(state_file, state)
+
+    # 2. Tag snapshots whose URLs were removed from Obsidian
+    for url in to_mark_removed:
+        try:
+            snapshots = fetch_snapshots_by_url(target_base_url, api_key, url)
+            if not snapshots:
+                entry = synced_map.get(url)
+                if isinstance(entry, dict):
+                    entry["removed_at"] = now_iso
+                    entry["missing_in_archivebox"] = True
+                    save_state(state_file, state)
+                summary["removed_not_found_count"] += 1
+                continue
+
+            for snap in snapshots:
+                existing_tags = set(snap.get("tags") or [])
+                if removed_tag not in existing_tags:
+                    resp = update_snapshot_tag(
+                        base_url=target_base_url,
+                        api_key=api_key,
+                        snapshot_id=snap["id"],
+                        tag_name=removed_tag,
+                        action="add",
+                    )
+                    if not resp.get("success", False):
+                        raise RuntimeError(f"Failed to add tag {removed_tag!r} to {snap['id']}: {resp}")
+
+            entry = synced_map.get(url)
+            if isinstance(entry, dict):
+                entry["removed_at"] = now_iso
+                entry.pop("missing_in_archivebox", None)
+                tags_list = list(entry.get("tags") or [])
+                if removed_tag not in tags_list:
+                    tags_list.append(removed_tag)
+                    entry["tags"] = sorted(tags_list)
+                save_state(state_file, state)
+            summary["removed_tagged_count"] += 1
+        except Exception as exc:
+            summary["tag_errors"].append({"url": url, "action": "add", "error": str(exc)})
+
+    # 3. Untag snapshots whose URLs reappeared in Obsidian
+    for url in to_restore:
+        try:
+            snapshots = fetch_snapshots_by_url(target_base_url, api_key, url)
+            for snap in snapshots:
+                snap_tags = snap.get("tags")
+                if snap_tags is None or removed_tag in snap_tags:
+                    resp = update_snapshot_tag(
+                        base_url=target_base_url,
+                        api_key=api_key,
+                        snapshot_id=snap["id"],
+                        tag_name=removed_tag,
+                        action="remove",
+                    )
+                    if not resp.get("success", False):
+                        raise RuntimeError(f"Failed to remove tag {removed_tag!r} from {snap['id']}: {resp}")
+
+            entry = synced_map.get(url)
+            if isinstance(entry, dict):
+                entry.pop("removed_at", None)
+                entry.pop("missing_in_archivebox", None)
+                tags_list = [t for t in (entry.get("tags") or []) if t != removed_tag]
+                entry["tags"] = sorted(tags_list)
+                save_state(state_file, state)
+            summary["restored_untagged_count"] += 1
+        except Exception as exc:
+            summary["tag_errors"].append({"url": url, "action": "remove", "error": str(exc)})
 
     return summary
 
@@ -573,6 +784,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     scan_p.add_argument("--vault", default=default_vault, help="Path to Obsidian vault directory.")
     scan_p.add_argument("--state-file", default=default_state, help="Path to local synced URL state JSON.")
     scan_p.add_argument("--limit", type=int, default=default_limit, help="Batch limit preview (0 = all).")
+    scan_p.add_argument("--removed-tag", default=REMOVED_TAG, help="Tag used for archived URLs no longer in Obsidian.")
     scan_p.add_argument("--json", action="store_true", help="Output JSON summary.")
 
     sync_p = sub.add_parser("sync", help="Push newly discovered vault links to ArchiveBox REST API v1.")
@@ -583,6 +795,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     sync_p.add_argument("--limit", type=int, default=default_limit, help="Max new URLs to queue per run (0 = unlimited).")
     sync_p.add_argument("--chunk-size", type=int, default=25, help="Max URLs per API POST call.")
     sync_p.add_argument("--proxmox-vmid", type=int, default=default_vmid, help="Optional Proxmox LXC VMID for DHCP fallback.")
+    sync_p.add_argument("--removed-tag", default=REMOVED_TAG, help="Tag applied to snapshots whose URLs were removed from Obsidian.")
+    sync_p.add_argument("--no-tag-removed", action="store_true", help="Skip tagging/untagging removed Obsidian links.")
     sync_p.add_argument("--dry-run", action="store_true", help="Preview batch without calling ArchiveBox API.")
     sync_p.add_argument("--json", action="store_true", help="Output JSON summary.")
 
@@ -607,14 +821,21 @@ def main(argv: Optional[List[str]] = None) -> int:
             api_key="",
             limit=args.limit,
             dry_run=True,
+            removed_tag=args.removed_tag,
         )
         if args.json:
             print(json.dumps(res, indent=2))
         else:
+            removed_info = ""
+            if res["removed_total_count"] or res["restored_pending_count"]:
+                removed_info = (
+                    f"; removed_from_vault={res['removed_total_count']} "
+                    f"(to_tag={res['removed_pending_count']}, to_restore={res['restored_pending_count']})"
+                )
             print(
                 f"Discovered {res['total_discovered']} archivable URLs "
                 f"({res['already_synced']} already synced, {res['pending_total']} pending; "
-                f"next batch={res['selected_count']}: {res['by_kind']})"
+                f"next batch={res['selected_count']}: {res['by_kind']}{removed_info})"
             )
         return 0
 
@@ -631,16 +852,47 @@ def main(argv: Optional[List[str]] = None) -> int:
             chunk_size=args.chunk_size,
             dry_run=args.dry_run,
             proxmox_vmid=args.proxmox_vmid,
+            tag_removed=not args.no_tag_removed,
+            removed_tag=args.removed_tag,
         )
         if args.json:
             print(json.dumps(res, indent=2))
         else:
             mode = "DRY-RUN" if args.dry_run else "SYNCED"
+            removed_note = ""
+            if res.get("removed_sync_skipped_reason"):
+                removed_note = f", removed-tag skipped: {res['removed_sync_skipped_reason']}"
+            elif (
+                res["removed_pending_count"]
+                or res["restored_pending_count"]
+                or res["removed_tagged_count"]
+                or res["restored_untagged_count"]
+            ):
+                if args.dry_run:
+                    removed_note = (
+                        f", to tag {res['removed_tag']}: {res['removed_pending_count']}, "
+                        f"to restore: {res['restored_pending_count']}"
+                    )
+                else:
+                    removed_note = (
+                        f", tagged {res['removed_tag']}: {res['removed_tagged_count']}, "
+                        f"restored: {res['restored_untagged_count']}"
+                    )
+                    if res["removed_not_found_count"]:
+                        removed_note += f", missing in ArchiveBox: {res['removed_not_found_count']}"
+                    if res["tag_errors"]:
+                        removed_note += f", tag errors: {len(res['tag_errors'])}"
             print(
                 f"[{mode}] Queued {res['queued_count']}/{res['selected_count']} URLs "
                 f"(already synced: {res['already_synced']}, remaining backlog: {res['remaining_after_run']}, "
-                f"types: {res['by_kind']})"
+                f"types: {res['by_kind']}{removed_note})"
             )
+            if res["tag_errors"]:
+                for err in res["tag_errors"]:
+                    print(
+                        f"WARNING: tag {err['action']} failed for {err['url']}: {err['error']}",
+                        file=sys.stderr,
+                    )
         return 0
 
     return 1
