@@ -84,8 +84,48 @@ def test_cli_render_to_file(tmp_path):
 def test_cli_push_dry_run_never_uses_network(tmp_path, capsys):
     note = tmp_path / "n.md"
     note.write_text("# Hello\n", encoding="utf-8")
-    rc = nt.main(
-        ["push", "--provider", "mailerlite", "--file", str(note), "--subject", "S", "--dry-run"]
-    )
+    rc = nt.main(["push", "--file", str(note), "--subject", "S", "--dry-run"])
+    out = capsys.readouterr().out
     assert rc == 0
-    assert '"provider": "mailerlite"' in capsys.readouterr().out
+    assert '"provider": "buttondown"' in out and '"status": "draft"' in out
+
+
+def test_push_payload_is_always_a_draft(monkeypatch):
+    captured = {}
+
+    def fake_post(url, headers, payload):
+        captured.update({"url": url, "headers": headers, "payload": payload})
+        return {"id": "em_123", "status": "draft"}
+
+    monkeypatch.setattr(nt, "_post", fake_post)
+
+    class Args:
+        subject = "December"
+        token = "k"
+        slug = ""
+        description = ""
+        email_type = "regular"
+
+    result = nt.push_buttondown("<p>x</p>", Args())
+    assert captured["payload"]["status"] == "draft"
+    assert captured["url"].endswith("/v1/emails")
+    assert captured["headers"]["Authorization"] == "Token k"
+    assert result["email_id"] == "em_123"
+
+
+def test_mailerlite_csv_to_buttondown_drops_bad_statuses(tmp_path):
+    src = tmp_path / "mailerlite.csv"
+    src.write_text(
+        "Email,Name,Last name,Groups,Subscribed at,Status\n"
+        "a@example.com,Ann,Lee,News,2026-01-05 09:00:00,Active\n"
+        "b@example.com,Bob,,News,2026-02-11 10:00:00,Unsubscribed\n"
+        "bad-address,,,News,,Active\n"
+        "a@example.com,Ann,Lee,News,2026-01-05 09:00:00,Active\n",
+        encoding="utf-8",
+    )
+    out = tmp_path / "out.csv"
+    stats = nt.mailerlite_csv_to_buttondown(str(src), str(out))
+    assert stats["kept"] == 1 and stats["dropped"] == 3
+    body = out.read_text(encoding="utf-8")
+    assert "a@example.com" in body and "b@example.com" not in body
+    assert "01/05/2026" in body and "Ann Lee" in body

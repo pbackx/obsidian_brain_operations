@@ -1,26 +1,34 @@
 #!/usr/bin/env python3
-"""newsletter_tool.py - Obsidian Markdown -> HTML e-mail -> campaign draft.
+"""newsletter_tool.py - Obsidian Markdown -> Buttondown draft e-mail.
 
-Rules followed: zero third-party dependencies (Flask Vibe philosophy: tiny,
-flat, explicit), no build step, every external call is a plain HTTP request
-through ``requests``.
+The vault's newsletter stack is **Buttondown** (decided 2026-12-08, see
+``Development/TODO/Investigate Marketing or Mailing Providers.md``). This
+tool does exactly three things, all Buttondown-specific:
 
-Two commands:
     render   Convert an Obsidian note into a responsive HTML e-mail file.
-    push     Render the note and create a DRAFT campaign at the provider
-             (MailerLite, Listmonk, Buttondown, Kit/ConvertKit v4).
+    push     Render the note and create a DRAFT e-mail in Buttondown.
+    migrate  Convert a MailerLite subscriber CSV export into the CSV layout
+             Buttondown's importer expects (dropping unsubscribed/bounced
+             contacts) so the list can be moved over safely.
 
-Nothing is ever sent: ``push`` always asks the provider for a draft.
+Rules followed: zero third-party dependencies beyond ``requests`` (Flask Vibe
+philosophy: tiny, flat, explicit), no build step, plain HTTP calls only.
+
+Nothing is ever sent. Buttondown's ``POST /v1/emails`` defaults a new e-mail
+to a *sendable* status, so this tool always sets ``status: draft`` explicitly
+and refuses to touch an existing (already scheduled/sent) e-mail.
 
 Examples
     python3 newsletter_tool.py render \
         --file "Marketing Ideas/Newsletter 2026-12.md" --out /tmp/news.html
 
-    python3 newsletter_tool.py push --provider mailerlite \
+    python3 newsletter_tool.py push \
         --file "Marketing Ideas/Newsletter 2026-12.md" \
-        --subject "December update" --from-name "Peter" \
-        --from-email "news@peated.be" --token "$MAILERLITE_TOKEN" \
-        --group 123456789 --dry-run
+        --subject "December update" --token "$BUTTONDOWN_API_KEY"
+
+    python3 newsletter_tool.py migrate \
+        --in ~/Downloads/mailerlite-subscribers.csv \
+        --out ~/buttondown-import.csv
 
 Obsidian syntax handled: YAML frontmatter (stripped), ``[[Note|Alias]]`` /
 ``[[Note]]`` wikilinks, ``![[image.png]]`` embeds, ``> [!note]`` callouts,
@@ -30,6 +38,8 @@ Obsidian syntax handled: YAML frontmatter (stripped), ``[[Note|Alias]]`` /
 from __future__ import annotations
 
 import argparse
+import csv
+import datetime as dt
 import html
 import json
 import os
@@ -382,8 +392,11 @@ def render_email(
 
 
 # --------------------------------------------------------------------------
-# Providers - every "push" creates a DRAFT only.
+# Buttondown - every "push" creates a DRAFT only.
 # --------------------------------------------------------------------------
+BUTTONDOWN_API = "https://api.buttondown.com/v1"
+
+
 class PushError(RuntimeError):
     pass
 
@@ -400,110 +413,147 @@ def _post(url: str, headers: dict, payload: dict) -> dict:
         return {}
 
 
-def push_mailerlite(html_body: str, args) -> dict:
-    payload = {
-        "name": args.name or args.subject,
-        "type": "regular",
-        "emails": [
-            {
-                "subject": args.subject,
-                "from": args.from_email,
-                "from_name": args.from_name,
-                "content": html_body,
-            }
-        ],
-    }
-    if args.group:
-        payload["groups"] = [str(g).strip() for g in args.group.split(",")]
-    data = _post(
-        "https://connect.mailerlite.com/api/campaigns",
-        {
-            "Authorization": f"Bearer {args.token}",
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-        },
-        payload,
-    )
-    cid = (data.get("data") or {}).get("id")
-    return {
-        "provider": "mailerlite",
-        "campaign_id": cid,
-        "draft_url": f"https://dashboard.mailerlite.com/campaigns/{cid}" if cid else "",
-        "status": "draft",
-    }
-
-
-def push_listmonk(html_body: str, args) -> dict:
-    if not args.list_id:
-        raise PushError("--list-id is required for Listmonk")
-    payload = {
-        "name": args.name or args.subject,
-        "subject": args.subject,
-        "lists": [int(x) for x in str(args.list_id).split(",")],
-        "type": "regular",
-        "content_type": "html",
-        "body": html_body,
-        "from_email": args.from_email,
-        "template_id": args.template_id,
-    }
-    base = args.endpoint.rstrip("/")
-    data = _post(
-        f"{base}/api/campaigns",
-        {"Authorization": f"token {args.token}", "Content-Type": "application/json"},
-        payload,
-    )
-    cid = (data.get("data") or {}).get("id")
-    return {
-        "provider": "listmonk",
-        "campaign_id": cid,
-        "draft_url": f"{base}/admin/campaigns/{cid}" if cid else "",
-        "status": "draft",
-    }
-
-
 def push_buttondown(html_body: str, args) -> dict:
+    """Create a DRAFT e-mail in Buttondown and return its edit URL."""
+    payload = {
+        "subject": args.subject,
+        "body": html_body,
+        "status": "draft",
+        "email_type": args.email_type,
+    }
+    if args.slug:
+        payload["slug"] = args.slug
+    if args.description:
+        payload["description"] = args.description
     data = _post(
-        "https://api.buttondown.email/v1/emails",
+        f"{BUTTONDOWN_API}/emails",
         {"Authorization": f"Token {args.token}", "Content-Type": "application/json"},
-        {"subject": args.subject, "body": html_body, "status": "draft"},
+        payload,
     )
-    cid = data.get("id")
+    eid = data.get("id")
     return {
         "provider": "buttondown",
-        "campaign_id": cid,
-        "draft_url": f"https://buttondown.com/emails/{cid}" if cid else "",
-        "status": "draft",
+        "email_id": eid,
+        "status": data.get("status", "draft"),
+        "edit_url": f"https://buttondown.com/emails/{eid}" if eid else "",
     }
 
 
-def push_kit(html_body: str, args) -> dict:
-    """Kit (ConvertKit) v4: broadcasts are created as drafts by default."""
-    data = _post(
-        "https://api.kit.com/v4/broadcasts",
-        {"Content-Type": "application/json", "X-Kit-Api-Key": args.token},
-        {
-            "subject": args.subject,
-            "content": html_body,
-            "description": args.name or args.subject,
-            "public": False,
-            "send_at": None,
-        },
-    )
-    bid = (data.get("broadcast") or {}).get("id")
+def submit_import(csv_path: str, args) -> dict:
+    """Upload a prepared CSV to Buttondown's subscriber importer."""
+    import requests
+
+    path = os.path.expanduser(csv_path)
+    with open(path, "rb") as fh:
+        resp = requests.post(
+            f"{BUTTONDOWN_API}/imports",
+            headers={"Authorization": f"Token {args.token}"},
+            files={"file": (os.path.basename(path), fh, "text/csv")},
+            data={"metadata": json.dumps({"source": args.source})} if args.source else {},
+            timeout=120,
+        )
+    if resp.status_code >= 300:
+        raise PushError(f"import -> HTTP {resp.status_code}: {resp.text[:400]}")
+    try:
+        data = resp.json()
+    except ValueError:
+        data = {}
     return {
-        "provider": "kit",
-        "campaign_id": bid,
-        "draft_url": f"https://app.kit.com/broadcasts/{bid}/edit" if bid else "",
-        "status": "draft",
+        "provider": "buttondown",
+        "import_id": data.get("id"),
+        "status": data.get("status", "queued"),
+        "results": data.get("results"),
     }
 
 
-PROVIDERS = {
-    "mailerlite": push_mailerlite,
-    "listmonk": push_listmonk,
-    "buttondown": push_buttondown,
-    "kit": push_kit,
-}
+# --------------------------------------------------------------------------
+# MailerLite export -> Buttondown import CSV
+# --------------------------------------------------------------------------
+# MailerLite CSV exports use human column names whose exact casing varies with
+# the account language/UI version, so every lookup is normalised.
+ACTIVE_STATUSES = {"active", "subscribed", "confirmed"}
+
+EMAIL_KEYS = ("email", "e-mail", "e-mailadres", "email address")
+DATE_KEYS = ("subscribed_at", "opt_in_date", "optin_date", "subscribed at",
+             "date", "created_at", "signup_date")
+TAG_KEYS = ("groups", "group", "tags", "tag", "lists")
+NAME_KEYS = ("name", "first_name", "voornaam", "first name")
+LASTNAME_KEYS = ("last_name", "lastname", "achternaam", "last name")
+STATUS_KEYS = ("status", "state")
+
+
+def _norm(key: str) -> str:
+    return re.sub(r"[\s_\-]+", " ", (key or "").strip().lower())
+
+
+def _pick(row: dict, keys: tuple) -> str:
+    normed = {_norm(k): (v or "") for k, v in row.items()}
+    for key in keys:
+        if _norm(key) in normed and normed[_norm(key)].strip():
+            return normed[_norm(key)].strip()
+    return ""
+
+
+def _buttondown_date(value: str) -> str:
+    """Buttondown wants ``Month/Day/Year``; pass through anything unparseable."""
+    value = value.strip()
+    if not value:
+        return ""
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d",
+                "%d/%m/%Y", "%m/%d/%Y", "%d-%m-%Y", "%d.%m.%Y"):
+        try:
+            return dt.datetime.strptime(value[: len(fmt) + 2].strip(), fmt).strftime("%m/%d/%Y")
+        except ValueError:
+            continue
+    return value
+
+
+def mailerlite_csv_to_buttondown(in_path: str, out_path: str = "", keep_bad: bool = False) -> dict:
+    """Rewrite a MailerLite subscriber export as a Buttondown import CSV.
+
+    Unsubscribed/bounced/junk/complained contacts are dropped by default: they
+    must never be imported into a fresh sending domain (deliverability + GDPR
+    consent hygiene).
+    """
+    in_path = os.path.expanduser(in_path)
+    with open(in_path, newline="", encoding="utf-8-sig") as fh:
+        reader = csv.DictReader(fh)
+        fieldnames = reader.fieldnames or []
+        if not any(_norm(f) in {_norm(k) for k in EMAIL_KEYS} for f in fieldnames):
+            raise PushError(f"no e-mail column found in {in_path} (columns: {fieldnames})")
+        rows, kept, dropped, seen = [], 0, 0, set()
+        for row in reader:
+            email = _pick(row, EMAIL_KEYS)
+            status = _pick(row, STATUS_KEYS).lower()
+            if not email or "@" not in email:
+                dropped += 1
+                continue
+            if email.lower() in seen:
+                dropped += 1
+                continue
+            if not keep_bad and status and status not in ACTIVE_STATUSES:
+                dropped += 1
+                continue
+            seen.add(email.lower())
+            name = " ".join(x for x in (_pick(row, NAME_KEYS), _pick(row, LASTNAME_KEYS)) if x)
+            rows.append(
+                {
+                    "email": email,
+                    "date": _buttondown_date(_pick(row, DATE_KEYS)),
+                    "tags": _pick(row, TAG_KEYS),
+                    "name": name,
+                }
+            )
+            kept += 1
+
+    out_path = os.path.expanduser(out_path or os.path.splitext(in_path)[0] + "-buttondown.csv")
+    with open(out_path, "w", newline="", encoding="utf-8") as fh:
+        writer = csv.DictWriter(fh, fieldnames=["email", "date", "tags", "name"])
+        writer.writeheader()
+        writer.writerows(rows)
+    return {"in": in_path, "out": out_path, "kept": kept, "dropped": dropped}
+
+
 
 
 # --------------------------------------------------------------------------
@@ -525,26 +575,41 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--preheader", default="", help="Hidden preheader text")
     r.add_argument("--footer-note", default="You are receiving this e-mail because you subscribed.")
 
-    s = sub.add_parser("push", help="render + create a DRAFT campaign")
-    s.add_argument("--provider", required=True, choices=sorted(PROVIDERS))
+    s = sub.add_parser("push", help="render + create a DRAFT e-mail in Buttondown")
     s.add_argument("--file", required=True)
     s.add_argument("--subject", required=True)
-    s.add_argument("--name", default="", help="Internal campaign name")
-    s.add_argument("--from-name", default=os.environ.get("NEWSLETTER_FROM_NAME", ""))
-    s.add_argument("--from-email", default=os.environ.get("NEWSLETTER_FROM_EMAIL", ""))
-    s.add_argument("--token", default=os.environ.get("NEWSLETTER_TOKEN", ""))
-    s.add_argument("--group", default="", help="MailerLite group ids (comma separated)")
-    s.add_argument("--list-id", default="", help="Listmonk list ids (comma separated)")
-    s.add_argument("--template-id", type=int, default=1, help="Listmonk template id")
-    s.add_argument("--endpoint", default=os.environ.get("LISTMONK_URL", "http://127.0.0.1:9000"))
+    s.add_argument("--token", default=os.environ.get("BUTTONDOWN_API_KEY", ""))
+    s.add_argument("--slug", default="", help="Optional URL slug for the archive")
+    s.add_argument("--description", default="", help="Internal note shown in the dashboard")
+    s.add_argument(
+        "--email-type",
+        default="regular",
+        choices=("regular", "premium"),
+        help="Buttondown e-mail type (premium = paid-subscriber only)",
+    )
     s.add_argument("--preheader", default="")
     s.add_argument("--dry-run", action="store_true", help="Render + print JSON, no HTTP")
+
+    m = sub.add_parser("migrate", help="MailerLite subscriber CSV -> Buttondown import CSV")
+    m.add_argument("--in", dest="in_path", required=True, help="MailerLite CSV export")
+    m.add_argument("--out", default="", help="Output CSV (default: <in>-buttondown.csv)")
+    m.add_argument(
+        "--keep-bad",
+        action="store_true",
+        help="Also keep unsubscribed/bounced/junk contacts (not recommended)",
+    )
+
+    i = sub.add_parser("import", help="upload a prepared CSV to Buttondown's importer")
+    i.add_argument("--file", required=True)
+    i.add_argument("--token", default=os.environ.get("BUTTONDOWN_API_KEY", ""))
+    i.add_argument("--source", default="", help="Optional source hint, e.g. mailerlite")
+    i.add_argument("--dry-run", action="store_true", help="Show the request, no HTTP")
     return p
 
 
 def main(argv: Iterable[str] | None = None) -> int:
     args = build_parser().parse_args(list(argv) if argv is not None else None)
-    md = _read(args.file)
+    md = _read(args.file) if args.command in ("render", "push") else ""
 
     if args.command == "render":
         out = render_email(
@@ -561,29 +626,64 @@ def main(argv: Iterable[str] | None = None) -> int:
             sys.stdout.write(out)
         return 0
 
-    html_body = render_email(md, subject=args.subject, preheader=args.preheader)
-    if not args.token and not args.dry_run:
-        print("error: --token (or NEWSLETTER_TOKEN) is required", file=sys.stderr)
-        return 2
-    if args.dry_run:
-        print(
-            json.dumps(
-                {
-                    "provider": args.provider,
-                    "subject": args.subject,
-                    "bytes": len(html_body),
-                    "preview": html_body[:220],
-                },
-                indent=2,
+    if args.command == "push":
+        html_body = render_email(md, subject=args.subject, preheader=args.preheader)
+        if args.dry_run:
+            print(
+                json.dumps(
+                    {
+                        "provider": "buttondown",
+                        "endpoint": f"{BUTTONDOWN_API}/emails",
+                        "status": "draft",
+                        "subject": args.subject,
+                        "bytes": len(html_body),
+                        "preview": html_body[:220],
+                    },
+                    indent=2,
+                )
             )
-        )
+            return 0
+        if not args.token:
+            print("error: --token (or BUTTONDOWN_API_KEY) is required", file=sys.stderr)
+            return 2
+        try:
+            result = push_buttondown(html_body, args)
+        except PushError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+        print(json.dumps(result, indent=2))
         return 0
+
     try:
-        result = PROVIDERS[args.provider](html_body, args)
+        if args.command == "migrate":
+            print(
+                json.dumps(
+                    mailerlite_csv_to_buttondown(args.in_path, args.out, args.keep_bad),
+                    indent=2,
+                )
+            )
+            return 0
+        if args.command == "import":
+            if args.dry_run:
+                print(
+                    json.dumps(
+                        {
+                            "endpoint": f"{BUTTONDOWN_API}/imports",
+                            "file": os.path.expanduser(args.file),
+                            "source": args.source or None,
+                        },
+                        indent=2,
+                    )
+                )
+                return 0
+            if not args.token:
+                print("error: --token (or BUTTONDOWN_API_KEY) is required", file=sys.stderr)
+                return 2
+            print(json.dumps(submit_import(args.file, args), indent=2))
+            return 0
     except PushError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
-    print(json.dumps(result, indent=2))
     return 0
 
 
