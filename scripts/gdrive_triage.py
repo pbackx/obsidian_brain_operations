@@ -498,6 +498,12 @@ def ensure_office_extension(name: str, category: str) -> str:
     return name
 
 
+def sanitize_export_filename(name: str) -> str:
+    """Replace path separators in a document filename so slashes in titles (e.g. '26/09/2019') never create subfolders."""
+    cleaned = (name or "").replace("/", "-").replace("\\", "-").replace("\x00", "").strip()
+    return cleaned or "Untitled"
+
+
 def _load_folder_cache_from_db(conn: sqlite3.Connection) -> Dict[str, Dict[str, Any]]:
     rows = conn.execute("SELECT id, name, parent_id, full_path, owned_by_me FROM drive_folders").fetchall()
     cache: Dict[str, Dict[str, Any]] = {}
@@ -668,6 +674,7 @@ def index_all_via_api(
             mime = doc.get("mimeType", "")
             category = categorize_item(raw_name, mime)
             export_name = ensure_office_extension(raw_name, category)
+            safe_export_name = sanitize_export_filename(export_name)
 
             parents = doc.get("parents") or []
             parent_id = parents[0] if parents else None
@@ -684,7 +691,7 @@ def index_all_via_api(
                     full_folder = "root"
                     top_folder = "root"
 
-            full_path = export_name if full_folder == "root" else f"{full_folder}/{export_name}"
+            full_path = safe_export_name if full_folder == "root" else f"{full_folder}/{safe_export_name}"
             mod_time = doc.get("modifiedTime", "")
             owners = doc.get("owners") or []
             owner_email = owners[0].get("emailAddress", "") if owners else ""
@@ -865,7 +872,9 @@ def build_collabora_edit_url(item: Dict[str, Any]) -> str:
 
     if not rel_target:
         folder = item.get("folder", "root")
-        fname = ensure_office_extension(item.get("name", ""), item.get("category", ""))
+        fname = sanitize_export_filename(
+            ensure_office_extension(item.get("name", ""), item.get("category", ""))
+        )
         rel_target = f"{folder}/{fname}" if (folder and folder != "root") else fname
 
     return f"{COLLABORA_WEB_URL}/edit/{urllib.parse.quote(rel_target, safe='')}"
@@ -975,23 +984,28 @@ def import_item_to_collabora(item_id: str, db_path: str = DEFAULT_DB_PATH) -> Tu
 
     folder = item["folder"]
     category = item["category"]
-    name = ensure_office_extension(item["name"], category)
+    safe_name = sanitize_export_filename(ensure_office_extension(item["name"], category))
 
     local_tmp_dir = os.path.expanduser("~/.cache/gdrive_triage/export")
     os.makedirs(local_tmp_dir, exist_ok=True)
-    local_tmp_file = os.path.join(local_tmp_dir, name)
+    local_tmp_file = os.path.join(local_tmp_dir, f"{item_id}_{safe_name}")
 
-    print(f"Exporting Google Doc ID '{item_id}' ('{name}') via Google Drive API v3...")
-    ok_exp, exp_msg = export_file_via_api(item_id, category, local_tmp_file)
-    if not ok_exp:
-        return False, exp_msg
+    try:
+        print(f"Exporting Google Doc ID '{item_id}' ('{safe_name}') via Google Drive API v3...")
+        ok_exp, exp_msg = export_file_via_api(item_id, category, local_tmp_file)
+        if not ok_exp:
+            return False, exp_msg
 
-    target_subfolder = folder if (folder and folder != "root") else ""
-    target_rel_path = f"{target_subfolder}/{name}" if target_subfolder else name
+        target_subfolder = folder if (folder and folder != "root") else ""
+        target_rel_path = f"{target_subfolder}/{safe_name}" if target_subfolder else safe_name
 
-    ok, upload_msg = upload_to_miniwopi(local_tmp_file, target_subfolder, name)
-    if os.path.exists(local_tmp_file):
-        os.remove(local_tmp_file)
+        ok, upload_msg = upload_to_miniwopi(local_tmp_file, target_subfolder, safe_name)
+    finally:
+        if os.path.exists(local_tmp_file):
+            try:
+                os.remove(local_tmp_file)
+            except OSError:
+                pass
 
     if not ok:
         return False, upload_msg
@@ -1018,12 +1032,22 @@ def archive_item_to_nas(item_id: str, db_path: str = DEFAULT_DB_PATH) -> Tuple[b
 
     folder = item["folder"]
     category = item["category"]
-    name = ensure_office_extension(item["name"], category)
+    safe_name = sanitize_export_filename(ensure_office_extension(item["name"], category))
 
     rel_dir = folder if (folder and folder != "root") else ""
     target_dir = os.path.join(NAS_ARCHIVE_DIR, rel_dir) if rel_dir else NAS_ARCHIVE_DIR
     os.makedirs(target_dir, exist_ok=True)
-    target_path = os.path.join(target_dir, name)
+    target_path = os.path.join(target_dir, safe_name)
+
+    # Disambiguate if another distinct Google Doc in the same folder already claimed this exact path
+    collision = conn.execute(
+        "SELECT id FROM items WHERE target_path = ? AND id != ? LIMIT 1",
+        (target_path, item_id),
+    ).fetchone()
+    if collision:
+        stem, ext = os.path.splitext(safe_name)
+        safe_name = f"{stem} ({item_id[:6]}){ext}"
+        target_path = os.path.join(target_dir, safe_name)
 
     ok_exp, exp_msg = export_file_via_api(item_id, category, target_path)
     if not ok_exp:
@@ -1092,6 +1116,103 @@ def update_item_status(item_id: str, status: str, db_path: str = DEFAULT_DB_PATH
     with conn:
         conn.execute("UPDATE items SET triage_status = ?, updated_at = ? WHERE id = ?", (status, now_iso, item_id))
     return True, f"Status updated to {status}"
+
+
+def execute_item_action(item_id: str, action: str, db_path: str = DEFAULT_DB_PATH) -> Tuple[bool, str, bool]:
+    """Execute a single triage action (`collabora`, `nas`, `delete`, `nas_and_delete`, `pending`)."""
+    if action == "collabora":
+        ok, msg = import_item_to_collabora(item_id, db_path)
+        return ok, msg, False
+    if action == "nas":
+        ok, msg = archive_item_to_nas(item_id, db_path)
+        return ok, msg, False
+    if action == "delete":
+        return delete_item_from_gdrive(item_id, db_path)
+    if action == "nas_and_delete":
+        ok_nas, msg_nas = archive_item_to_nas(item_id, db_path)
+        if not ok_nas:
+            return False, f"NAS export failed (not deleted from Drive): {msg_nas}", False
+        conn = get_db(db_path)
+        row = conn.execute("SELECT target_path FROM items WHERE id = ?", (item_id,)).fetchone()
+        tpath = row["target_path"] if row else ""
+        if not tpath or not os.path.isfile(tpath) or os.path.getsize(tpath) <= 0:
+            return False, f"Exported NAS file missing or empty at '{tpath}' (not deleted from Drive)", False
+        ok_del, msg_del, needs_upgrade = delete_item_from_gdrive(item_id, db_path)
+        if not ok_del:
+            return False, f"Archived to NAS ({tpath}), but Drive delete failed: {msg_del}", needs_upgrade
+        return True, f"Archived to NAS & moved original to Google Drive Trash: {tpath}", False
+    if action == "pending":
+        ok, msg = update_item_status(item_id, "pending", db_path)
+        return ok, msg, False
+    return False, f"Unknown action: {action}", False
+
+
+def execute_bulk_action(
+    item_ids: List[str],
+    action: str,
+    db_path: str = DEFAULT_DB_PATH,
+    max_workers: int = 2,
+) -> Dict[str, Any]:
+    """Process a batch of item IDs with bounded concurrency to respect Drive API rate limits & low RAM."""
+    dedup_ids: List[str] = []
+    seen = set()
+    for raw_id in item_ids:
+        sid = str(raw_id or "").strip()
+        if sid and sid not in seen:
+            seen.add(sid)
+            dedup_ids.append(sid)
+
+    if not dedup_ids:
+        return {
+            "ok": False,
+            "total": 0,
+            "succeeded": 0,
+            "failed": 0,
+            "needs_oauth_upgrade": False,
+            "results": [],
+            "message": "No item IDs provided.",
+        }
+
+    results: List[Dict[str, Any]] = []
+    succeeded = 0
+    failed = 0
+    needs_upgrade = False
+    abort_event = threading.Event()
+
+    def _worker(iid: str) -> Dict[str, Any]:
+        if abort_event.is_set():
+            return {"id": iid, "ok": False, "skipped": True, "message": "Aborted due to OAuth scope requirement."}
+        try:
+            ok, msg, req_upg = execute_item_action(iid, action, db_path)
+        except Exception as exc:
+            ok, msg, req_upg = False, str(exc), False
+        if req_upg:
+            abort_event.set()
+        return {"id": iid, "ok": ok, "message": msg, "needs_oauth_upgrade": req_upg}
+
+    workers = max(1, min(max_workers, len(dedup_ids), 3))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for res in pool.map(_worker, dedup_ids):
+            results.append(res)
+            if res.get("needs_oauth_upgrade"):
+                needs_upgrade = True
+            if res.get("ok"):
+                succeeded += 1
+            else:
+                failed += 1
+
+    summary_msg = f"Bulk '{action}' finished: {succeeded}/{len(dedup_ids)} succeeded"
+    if failed:
+        summary_msg += f", {failed} failed"
+    return {
+        "ok": failed == 0,
+        "total": len(dedup_ids),
+        "succeeded": succeeded,
+        "failed": failed,
+        "needs_oauth_upgrade": needs_upgrade,
+        "results": results,
+        "message": summary_msg,
+    }
 
 
 # ----------------------------------------------------------------------
@@ -1317,6 +1438,147 @@ HTML_TEMPLATE = r"""<!doctype html>
     tr:hover {
       background: #f8fafc;
     }
+    tr.row-selected {
+      background: #f5f3ff;
+    }
+    tr.row-selected:hover {
+      background: #ede9fe;
+    }
+    th.col-check, td.col-check {
+      width: 36px;
+      padding: 0.65rem 0.5rem 0.65rem 0.85rem;
+      text-align: center;
+    }
+    input.cb-select {
+      width: 16px;
+      height: 16px;
+      cursor: pointer;
+      accent-color: var(--purple);
+      vertical-align: middle;
+    }
+    input.cb-select:disabled {
+      cursor: not-allowed;
+      opacity: 0.4;
+    }
+    .bulk-bar {
+      position: sticky;
+      top: 0.5rem;
+      z-index: 100;
+      background: var(--card-bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 0.7rem 1rem;
+      margin-bottom: 0.9rem;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 0.75rem;
+      transition: border-color 0.15s, box-shadow 0.15s, background 0.15s;
+    }
+    .bulk-bar.has-selection {
+      background: #faf5ff;
+      border-color: #c084fc;
+      box-shadow: 0 4px 12px rgba(147, 51, 234, 0.12);
+    }
+    .bulk-left, .bulk-right {
+      display: flex;
+      align-items: center;
+      gap: 0.55rem;
+      flex-wrap: wrap;
+    }
+    .bulk-count {
+      font-size: 0.88rem;
+      font-weight: 600;
+      color: var(--text);
+    }
+    .bulk-bar.has-selection .bulk-count {
+      color: #6b21a8;
+    }
+    button.btn-bulk {
+      padding: 0.44rem 0.8rem;
+      font-size: 0.83rem;
+      font-weight: 600;
+      border-radius: 6px;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 0.3rem;
+      transition: opacity 0.15s, background 0.15s;
+    }
+    button.btn-bulk:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+    button.btn-bulk-nas {
+      background: var(--purple);
+      color: white;
+      border: 1px solid var(--purple);
+    }
+    button.btn-bulk-nas:hover:not(:disabled) {
+      background: #7e22ce;
+    }
+    button.btn-bulk-collab {
+      background: var(--primary);
+      color: white;
+      border: 1px solid var(--primary);
+    }
+    button.btn-bulk-collab:hover:not(:disabled) {
+      background: var(--primary-hover);
+    }
+    button.btn-bulk-nas-del {
+      background: white;
+      color: #6b21a8;
+      border: 1px solid #c084fc;
+    }
+    button.btn-bulk-nas-del:hover:not(:disabled) {
+      background: #f3e8ff;
+    }
+    button.btn-bulk-delete {
+      background: white;
+      color: var(--danger);
+      border: 1px solid #fca5a5;
+    }
+    button.btn-bulk-delete:hover:not(:disabled) {
+      background: #fef2f2;
+    }
+    button.btn-bulk-subtle {
+      padding: 0.32rem 0.65rem;
+      font-size: 0.78rem;
+      font-weight: 500;
+      border-radius: 5px;
+      background: #f1f5f9;
+      color: #334155;
+      border: 1px solid #cbd5e1;
+      cursor: pointer;
+    }
+    button.btn-bulk-subtle:hover:not(:disabled) {
+      background: #e2e8f0;
+    }
+    .bulk-progress-wrap {
+      width: 100%;
+      display: none;
+      align-items: center;
+      gap: 0.75rem;
+      padding-top: 0.45rem;
+      border-top: 1px solid #e9d5ff;
+      font-size: 0.83rem;
+      color: #4c1d95;
+    }
+    .bulk-progress-track {
+      flex: 1;
+      min-width: 160px;
+      height: 8px;
+      background: #e9d5ff;
+      border-radius: 999px;
+      overflow: hidden;
+    }
+    .bulk-progress-fill {
+      height: 100%;
+      width: 0%;
+      background: var(--purple);
+      transition: width 0.18s ease;
+    }
     .badge {
       display: inline-block;
       padding: 0.2rem 0.5rem;
@@ -1502,10 +1764,10 @@ HTML_TEMPLATE = r"""<!doctype html>
 
     <div class="toolbar">
       <label for="folder-select">Folder / Subfolder:</label>
-      <select id="folder-select" onchange="loadItems()">
+      <select id="folder-select" onchange="onFilterChanged()">
         <option value="all">All Folders</option>
       </select>
-      <button class="btn-primary" onclick="rescanAll()">🔄 Sync All from Drive API</button>
+      <button class="btn-primary" id="btn-rescan" onclick="rescanAll()">🔄 Sync All from Drive API</button>
 
       <input type="search" id="search-box" placeholder="Instant search by document title or folder path..." oninput="debounceSearch()">
 
@@ -1526,9 +1788,31 @@ HTML_TEMPLATE = r"""<!doctype html>
       </div>
     </div>
 
+    <div class="bulk-bar" id="bulk-bar">
+      <div class="bulk-left">
+        <span class="bulk-count" id="bulk-count-label">0 files selected</span>
+        <button class="btn-bulk-subtle" id="btn-select-pending" onclick="selectPendingVisible()" title="Check all pending (unconverted) documents currently visible in the table">☑ Select Pending in View (0)</button>
+        <button class="btn-bulk-subtle" id="btn-clear-sel" onclick="clearSelection()" style="display:none;">✕ Clear</button>
+        <span style="font-size:0.77rem;color:var(--text-muted);">Tip: Shift+click checkboxes to select a range</span>
+      </div>
+      <div class="bulk-right">
+        <button class="btn-bulk btn-bulk-nas" id="btn-bulk-nas" disabled onclick="runBulkAction('nas')" title="Export all selected documents via Google Drive API v3 and archive to Synology NAS">💾 Export Selected to NAS</button>
+        <button class="btn-bulk btn-bulk-collab" id="btn-bulk-collab" disabled onclick="runBulkAction('collabora')" title="Export all selected documents via Google Drive API v3 and upload to Collabora">✨ To Collabora</button>
+        <button class="btn-bulk btn-bulk-nas-del" id="btn-bulk-nas-del" disabled onclick="runBulkAction('nas_and_delete')" title="Export all selected documents to Synology NAS first, verify non-empty files, then move originals to Google Drive Trash">💾+🗑 NAS &amp; Delete from Drive</button>
+        <button class="btn-bulk btn-bulk-delete" id="btn-bulk-delete" disabled onclick="runBulkAction('delete')" title="Move all selected documents to Google Drive Trash via Drive API v3">🗑 Delete from Drive</button>
+      </div>
+      <div class="bulk-progress-wrap" id="bulk-progress-wrap">
+        <span id="bulk-progress-text" style="font-weight:600;white-space:nowrap;">Processing...</span>
+        <div class="bulk-progress-track"><div class="bulk-progress-fill" id="bulk-progress-fill"></div></div>
+        <span id="bulk-progress-detail" style="color:var(--text-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:340px;"></span>
+        <button class="btn-bulk-subtle" id="btn-bulk-stop" onclick="requestBulkStop()">⏹ Stop</button>
+      </div>
+    </div>
+
     <table>
       <thead>
         <tr>
+          <th class="col-check"><input type="checkbox" class="cb-select" id="select-all-cb" onchange="toggleSelectAllVisible(this.checked)" title="Select / deselect all visible documents"></th>
           <th>Google Document &amp; Full Folder Path</th>
           <th>Google Type &amp; Export Target</th>
           <th>Conversion State</th>
@@ -1538,7 +1822,7 @@ HTML_TEMPLATE = r"""<!doctype html>
         </tr>
       </thead>
       <tbody id="items-body">
-        <tr><td colspan="6" style="text-align:center;padding:2rem;">Loading owned Google-native documents...</td></tr>
+        <tr><td colspan="7" style="text-align:center;padding:2rem;">Loading owned Google-native documents...</td></tr>
       </tbody>
     </table>
   </div>
@@ -1576,6 +1860,22 @@ HTML_TEMPLATE = r"""<!doctype html>
     let currentStatus = 'all';
     let searchTimeout = null;
     let pendingDeleteItemId = null;
+    let visibleItems = [];
+    let selectedIds = new Set();
+    let lastClickedIdx = null;
+    let bulkRunning = false;
+    let bulkStopRequested = false;
+
+    function isItemSelectable(it) {
+      return !(it.triage_status === 'deleted' || it.drive_deleted === 1);
+    }
+
+    function onFilterChanged() {
+      if (bulkRunning) return;
+      selectedIds.clear();
+      lastClickedIdx = null;
+      loadItems();
+    }
 
     async function fetchOAuthStatus() {
       try {
@@ -1639,7 +1939,10 @@ HTML_TEMPLATE = r"""<!doctype html>
     }
 
     function setCategory(cat) {
+      if (bulkRunning) return;
       currentCategory = cat;
+      selectedIds.clear();
+      lastClickedIdx = null;
       document.querySelectorAll('#category-pills .pill').forEach(p => {
         p.classList.toggle('active', p.dataset.cat === cat);
       });
@@ -1647,7 +1950,10 @@ HTML_TEMPLATE = r"""<!doctype html>
     }
 
     function setStatus(st) {
+      if (bulkRunning) return;
       currentStatus = st;
+      selectedIds.clear();
+      lastClickedIdx = null;
       document.querySelectorAll('#status-pills .pill').forEach(p => {
         p.classList.toggle('active', p.dataset.status === st);
       });
@@ -1655,8 +1961,13 @@ HTML_TEMPLATE = r"""<!doctype html>
     }
 
     function debounceSearch() {
+      if (bulkRunning) return;
       clearTimeout(searchTimeout);
-      searchTimeout = setTimeout(loadItems, 180);
+      searchTimeout = setTimeout(() => {
+        selectedIds.clear();
+        lastClickedIdx = null;
+        loadItems();
+      }, 180);
     }
 
     function formatTypeBadge(cat) {
@@ -1706,6 +2017,33 @@ HTML_TEMPLATE = r"""<!doctype html>
       return name.replace(/\.(xlsx|docx|pptx|svg)$/i, '');
     }
 
+    function buildRowActionsHtml(it) {
+      const cleanTitle = stripPreviewExtension(it.name);
+      const editUrl = it.collabora_edit_url;
+      const safeNameJs = escapeHtml(cleanTitle).replace(/'/g, "\\'");
+      let actionBtns = '';
+      if (it.triage_status === 'imported_collabora') {
+        actionBtns += `<a href="${editUrl}" target="_blank" class="btn-action collab" title="Inspect converted file in Collabora">Open in Collabora ↗</a>`;
+        if (!it.drive_deleted) {
+          actionBtns += `<button class="btn-action delete" title="Move original to Google Drive Trash via Drive API v3" onclick="confirmDelete('${it.id}', '${safeNameJs}')">🗑 Delete from Drive</button>`;
+        }
+      } else if (it.triage_status === 'archived_nas') {
+        actionBtns += `<button class="btn-action collab" title="Also convert &amp; import to Collabora" onclick="doAction('${it.id}', 'collabora')">✨ To Collabora</button>`;
+        if (!it.drive_deleted) {
+          actionBtns += `<button class="btn-action delete" title="Move original to Google Drive Trash via Drive API v3" onclick="confirmDelete('${it.id}', '${safeNameJs}')">🗑 Delete from Drive</button>`;
+        }
+      } else if (it.triage_status === 'deleted' || it.drive_deleted === 1) {
+        actionBtns = `<span style="color:var(--text-muted);font-size:0.8rem">Deleted from Google Drive</span>`;
+      } else {
+        actionBtns = `
+          <button class="btn-action collab" title="Export via Drive API v3 &amp; upload to Collabora" onclick="doAction('${it.id}', 'collabora')">✨ To Collabora</button>
+          <button class="btn-action nas" title="Export via Drive API v3 &amp; archive to NAS" onclick="doAction('${it.id}', 'nas')">💾 To NAS</button>
+          <button class="btn-action delete" title="Move directly to Google Drive Trash via Drive API v3" onclick="confirmDelete('${it.id}', '${safeNameJs}')">🗑 Delete</button>
+        `;
+      }
+      return actionBtns;
+    }
+
     async function loadItems() {
       const folder = document.getElementById('folder-select').value;
       const q = document.getElementById('search-box').value;
@@ -1717,59 +2055,327 @@ HTML_TEMPLATE = r"""<!doctype html>
       });
       const res = await fetch('/api/items?' + params.toString());
       const items = await res.json();
+      visibleItems = items || [];
       const tbody = document.getElementById('items-body');
 
-      if (!items || items.length === 0) {
-        tbody.innerHTML = '<tr><td colspan="6" style="text-align:center;padding:2rem;color:#64748b">No matching user-owned Google-native documents found.</td></tr>';
+      // Prune any selected IDs that are no longer visible or no longer selectable
+      const validSelectable = new Set(visibleItems.filter(isItemSelectable).map(it => it.id));
+      for (const sid of Array.from(selectedIds)) {
+        if (!validSelectable.has(sid)) {
+          selectedIds.delete(sid);
+        }
+      }
+
+      if (!visibleItems || visibleItems.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="7" style="text-align:center;padding:2rem;color:#64748b">No matching user-owned Google-native documents found.</td></tr>';
+        updateSelectionUI();
         return;
       }
 
       let htmlRows = '';
-      for (const it of items) {
+      for (let idx = 0; idx < visibleItems.length; idx++) {
+        const it = visibleItems[idx];
         const driveUrl = 'https://drive.google.com/open?id=' + encodeURIComponent(it.id);
         const cleanTitle = stripPreviewExtension(it.name);
-        const editUrl = it.collabora_edit_url;
-        const safeNameJs = escapeHtml(cleanTitle).replace(/'/g, "\\'");
+        const selectable = isItemSelectable(it);
+        const isChecked = selectable && selectedIds.has(it.id);
+        const actionBtns = buildRowActionsHtml(it);
 
-        let actionBtns = '';
-        if (it.triage_status === 'imported_collabora') {
-          actionBtns += `<a href="${editUrl}" target="_blank" class="btn-action collab" title="Inspect converted file in Collabora">Open in Collabora ↗</a>`;
-          if (!it.drive_deleted) {
-            actionBtns += `<button class="btn-action delete" title="Move original to Google Drive Trash via Drive API v3" onclick="confirmDelete('${it.id}', '${safeNameJs}')">🗑 Delete from Drive</button>`;
-          }
-        } else if (it.triage_status === 'archived_nas') {
-          actionBtns += `<button class="btn-action collab" title="Also convert &amp; import to Collabora" onclick="doAction('${it.id}', 'collabora')">✨ To Collabora</button>`;
-          if (!it.drive_deleted) {
-            actionBtns += `<button class="btn-action delete" title="Move original to Google Drive Trash via Drive API v3" onclick="confirmDelete('${it.id}', '${safeNameJs}')">🗑 Delete from Drive</button>`;
-          }
-        } else if (it.triage_status === 'deleted' || it.drive_deleted === 1) {
-          actionBtns = `<span style="color:var(--text-muted);font-size:0.8rem">Deleted from Google Drive</span>`;
-        } else {
-          actionBtns = `
-            <button class="btn-action collab" title="Export via Drive API v3 &amp; upload to Collabora" onclick="doAction('${it.id}', 'collabora')">✨ To Collabora</button>
-            <button class="btn-action nas" title="Export via Drive API v3 &amp; archive to NAS" onclick="doAction('${it.id}', 'nas')">💾 To NAS</button>
-            <button class="btn-action delete" title="Move directly to Google Drive Trash via Drive API v3" onclick="confirmDelete('${it.id}', '${safeNameJs}')">🗑 Delete</button>
-          `;
-        }
+        const cbHtml = selectable
+          ? `<input type="checkbox" class="cb-select row-cb" data-id="${escapeHtml(it.id)}" data-idx="${idx}" ${isChecked ? 'checked' : ''} onclick="onRowCheckboxClick(event, '${it.id}', ${idx})">`
+          : `<input type="checkbox" class="cb-select" disabled title="Already moved to Google Drive Trash">`;
 
         htmlRows += `
-          <tr>
+          <tr id="row-${escapeHtml(it.id)}" class="${isChecked ? 'row-selected' : ''}">
+            <td class="col-check">${cbHtml}</td>
             <td>
               <a href="${driveUrl}" target="_blank" class="file-name" title="Open original in Google Drive">${escapeHtml(cleanTitle)}</a>
               <span class="file-path">Folder: <strong>${escapeHtml(it.folder)}</strong> · Export path: ${escapeHtml(it.path)}</span>
             </td>
             <td>${formatTypeBadge(it.category)}</td>
-            <td>${formatConversionState(it)}</td>
+            <td class="cell-conv">${formatConversionState(it)}</td>
             <td>${formatDate(it.mod_time)}</td>
-            <td>${formatStatusBadges(it)}</td>
-            <td><div class="btn-group">${actionBtns}</div></td>
+            <td class="cell-status">${formatStatusBadges(it)}</td>
+            <td class="cell-actions"><div class="btn-group">${actionBtns}</div></td>
           </tr>
         `;
       }
       tbody.innerHTML = htmlRows;
+      updateSelectionUI();
+    }
+
+    function onRowCheckboxClick(ev, id, idx) {
+      if (bulkRunning) {
+        ev.preventDefault();
+        return;
+      }
+      const checked = ev.target.checked;
+      if (ev.shiftKey && lastClickedIdx !== null && lastClickedIdx !== idx) {
+        const start = Math.min(lastClickedIdx, idx);
+        const end = Math.max(lastClickedIdx, idx);
+        for (let i = start; i <= end; i++) {
+          const item = visibleItems[i];
+          if (item && isItemSelectable(item)) {
+            if (checked) selectedIds.add(item.id);
+            else selectedIds.delete(item.id);
+          }
+        }
+      } else {
+        if (checked) selectedIds.add(id);
+        else selectedIds.delete(id);
+      }
+      lastClickedIdx = idx;
+      syncCheckboxesInDom();
+      updateSelectionUI();
+    }
+
+    function toggleSelectAllVisible(checked) {
+      if (bulkRunning) return;
+      for (const it of visibleItems) {
+        if (isItemSelectable(it)) {
+          if (checked) selectedIds.add(it.id);
+          else selectedIds.delete(it.id);
+        }
+      }
+      syncCheckboxesInDom();
+      updateSelectionUI();
+    }
+
+    function selectPendingVisible() {
+      if (bulkRunning) return;
+      selectedIds.clear();
+      for (const it of visibleItems) {
+        if (it.triage_status === 'pending' && !it.drive_deleted) {
+          selectedIds.add(it.id);
+        }
+      }
+      syncCheckboxesInDom();
+      updateSelectionUI();
+    }
+
+    function clearSelection() {
+      if (bulkRunning) return;
+      selectedIds.clear();
+      lastClickedIdx = null;
+      syncCheckboxesInDom();
+      updateSelectionUI();
+    }
+
+    function syncCheckboxesInDom() {
+      document.querySelectorAll('input.row-cb').forEach(cb => {
+        const id = cb.dataset.id;
+        const isSel = selectedIds.has(id);
+        cb.checked = isSel;
+        const tr = document.getElementById('row-' + id);
+        if (tr) tr.classList.toggle('row-selected', isSel);
+      });
+    }
+
+    function updateSelectionUI() {
+      const count = selectedIds.size;
+      const selectableVisible = visibleItems.filter(isItemSelectable);
+      const pendingVisible = visibleItems.filter(it => it.triage_status === 'pending' && !it.drive_deleted);
+
+      const allCb = document.getElementById('select-all-cb');
+      if (allCb) {
+        if (selectableVisible.length === 0) {
+          allCb.checked = false;
+          allCb.indeterminate = false;
+          allCb.disabled = true;
+        } else {
+          allCb.disabled = bulkRunning;
+          const selectedVisibleCount = selectableVisible.filter(it => selectedIds.has(it.id)).length;
+          allCb.checked = selectedVisibleCount === selectableVisible.length && selectableVisible.length > 0;
+          allCb.indeterminate = selectedVisibleCount > 0 && selectedVisibleCount < selectableVisible.length;
+        }
+      }
+
+      const bar = document.getElementById('bulk-bar');
+      bar.classList.toggle('has-selection', count > 0 || bulkRunning);
+
+      const lbl = document.getElementById('bulk-count-label');
+      lbl.innerText = count === 1 ? '☑ 1 file selected' : (count > 0 ? `☑ ${count} files selected` : '0 files selected');
+
+      const btnPending = document.getElementById('btn-select-pending');
+      btnPending.innerText = `☑ Select Pending in View (${pendingVisible.length})`;
+      btnPending.disabled = bulkRunning || pendingVisible.length === 0;
+
+      const btnClear = document.getElementById('btn-clear-sel');
+      btnClear.style.display = (count > 0 && !bulkRunning) ? 'inline-block' : 'none';
+
+      const suffix = count > 0 ? ` (${count})` : '';
+      const btnNas = document.getElementById('btn-bulk-nas');
+      const btnCollab = document.getElementById('btn-bulk-collab');
+      const btnNasDel = document.getElementById('btn-bulk-nas-del');
+      const btnDel = document.getElementById('btn-bulk-delete');
+
+      btnNas.innerText = `💾 Export Selected to NAS${suffix}`;
+      btnCollab.innerText = `✨ To Collabora${suffix}`;
+      btnNasDel.innerText = `💾+🗑 NAS & Delete${suffix}`;
+      btnDel.innerText = `🗑 Delete from Drive${suffix}`;
+
+      const disableActions = bulkRunning || count === 0;
+      btnNas.disabled = disableActions;
+      btnCollab.disabled = disableActions;
+      btnNasDel.disabled = disableActions;
+      btnDel.disabled = disableActions;
+    }
+
+    function updateRowInPlace(updatedItem) {
+      if (!updatedItem || !updatedItem.id) return;
+      const idx = visibleItems.findIndex(it => it.id === updatedItem.id);
+      if (idx !== -1) {
+        visibleItems[idx] = updatedItem;
+      }
+      const tr = document.getElementById('row-' + updatedItem.id);
+      if (!tr) return;
+      const cellConv = tr.querySelector('.cell-conv');
+      const cellStatus = tr.querySelector('.cell-status');
+      const cellActions = tr.querySelector('.cell-actions');
+      if (cellConv) cellConv.innerHTML = formatConversionState(updatedItem);
+      if (cellStatus) cellStatus.innerHTML = formatStatusBadges(updatedItem);
+      if (cellActions) cellActions.innerHTML = `<div class="btn-group">${buildRowActionsHtml(updatedItem)}</div>`;
+      if (!isItemSelectable(updatedItem)) {
+        const cb = tr.querySelector('input.row-cb');
+        if (cb) {
+          cb.checked = false;
+          cb.disabled = true;
+          cb.classList.remove('row-cb');
+        }
+      }
+    }
+
+    function requestBulkStop() {
+      bulkStopRequested = true;
+      const stopBtn = document.getElementById('btn-bulk-stop');
+      if (stopBtn) {
+        stopBtn.disabled = true;
+        stopBtn.innerText = 'Stopping...';
+      }
+    }
+
+    async function runBulkAction(action) {
+      if (bulkRunning || selectedIds.size === 0) return;
+
+      // Preserve visual table order for processing
+      const orderedIds = visibleItems
+        .filter(it => selectedIds.has(it.id) && isItemSelectable(it))
+        .map(it => it.id);
+      if (orderedIds.length === 0) return;
+
+      const count = orderedIds.length;
+      const actionLabels = {
+        nas: 'Export to Synology NAS',
+        collabora: 'Convert & upload to Collabora',
+        nas_and_delete: 'Export to NAS & move originals to Google Drive Trash',
+        delete: 'Move to Google Drive Trash'
+      };
+      const label = actionLabels[action] || action;
+
+      if (action === 'delete') {
+        if (!confirm(`Move ${count} selected document(s) to Google Drive Trash via Google Drive API v3?`)) {
+          return;
+        }
+      } else if (action === 'nas_and_delete') {
+        if (!confirm(`Export ${count} selected document(s) to Synology NAS AND move the Google Drive originals to Trash afterwards?\n\n(Files are only moved to Trash if the NAS export succeeds and writes a non-empty file.)`)) {
+          return;
+        }
+      }
+
+      bulkRunning = true;
+      bulkStopRequested = false;
+      updateSelectionUI();
+
+      const progWrap = document.getElementById('bulk-progress-wrap');
+      const progText = document.getElementById('bulk-progress-text');
+      const progFill = document.getElementById('bulk-progress-fill');
+      const progDetail = document.getElementById('bulk-progress-detail');
+      const stopBtn = document.getElementById('btn-bulk-stop');
+
+      progWrap.style.display = 'flex';
+      stopBtn.disabled = false;
+      stopBtn.innerText = '⏹ Stop';
+      progFill.style.width = '0%';
+      progText.innerText = `⏳ ${label}: 0 / ${count}`;
+      progDetail.innerText = 'Starting...';
+
+      const itemById = new Map(visibleItems.map(it => [it.id, it]));
+      let nextIndex = 0;
+      let completed = 0;
+      let succeeded = 0;
+      let failed = 0;
+      let lastError = '';
+      let oauthNeeded = false;
+
+      async function worker() {
+        while (true) {
+          if (bulkStopRequested || oauthNeeded) break;
+          const myIdx = nextIndex++;
+          if (myIdx >= orderedIds.length) break;
+          const itemId = orderedIds[myIdx];
+          const itemObj = itemById.get(itemId);
+          const title = itemObj ? stripPreviewExtension(itemObj.name) : itemId;
+          progDetail.innerText = title;
+
+          try {
+            const res = await fetch('/api/action', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ id: itemId, action: action })
+            });
+            const data = await res.json();
+            if (data.ok) {
+              succeeded++;
+              selectedIds.delete(itemId);
+              if (data.item) updateRowInPlace(data.item);
+            } else {
+              failed++;
+              lastError = data.message || 'Unknown error';
+              if (data.item) updateRowInPlace(data.item);
+              if (data.needs_oauth_upgrade) {
+                oauthNeeded = true;
+              }
+            }
+          } catch (err) {
+            failed++;
+            lastError = String(err);
+          }
+
+          completed++;
+          const pct = Math.round((completed / count) * 100);
+          progFill.style.width = pct + '%';
+          progText.innerText = `⏳ ${label}: ${completed} / ${count} (${pct}%)`;
+          syncCheckboxesInDom();
+        }
+      }
+
+      // Run 2 concurrent workers: ~2x throughput while gentle on Google Drive API rate limits & Debmox RAM
+      const concurrency = Math.min(2, orderedIds.length);
+      const workers = [];
+      for (let w = 0; w < concurrency; w++) {
+        workers.push(worker());
+      }
+      await Promise.all(workers);
+
+      bulkRunning = false;
+      progWrap.style.display = 'none';
+
+      await Promise.all([fetchStats(), loadItems()]);
+
+      if (oauthNeeded) {
+        showToast('Google OAuth delete scope required — opening authorization modal.', true);
+        openOAuthModal();
+      } else if (bulkStopRequested) {
+        showToast(`Stopped after ${completed}/${count} (${succeeded} succeeded, ${count - succeeded} left selected).`, failed > 0);
+      } else if (failed === 0) {
+        showToast(`✅ ${label} complete: all ${succeeded} file(s) processed!`);
+      } else {
+        showToast(`⚠️ Finished: ${succeeded} succeeded, ${failed} failed (failed items kept selected). Last error: ${lastError}`, true);
+      }
     }
 
     function confirmDelete(id, title) {
+      if (bulkRunning) return;
       if (!confirm('Move "' + title + '" to Google Drive Trash via Google Drive API v3?')) {
         return;
       }
@@ -1777,6 +2383,7 @@ HTML_TEMPLATE = r"""<!doctype html>
     }
 
     async function doAction(id, act) {
+      if (bulkRunning) return;
       showToast('Processing via Google Drive API v3: ' + act + '...');
       const res = await fetch('/api/action', {
         method: 'POST',
@@ -1785,6 +2392,7 @@ HTML_TEMPLATE = r"""<!doctype html>
       });
       const data = await res.json();
       if (data.ok) {
+        selectedIds.delete(id);
         showToast(data.message);
         loadItems();
         fetchStats();
@@ -1798,6 +2406,7 @@ HTML_TEMPLATE = r"""<!doctype html>
     }
 
     async function rescanAll() {
+      if (bulkRunning) return;
       showToast('Querying Google Drive REST API v3 for all owned Google-native documents...');
       const res = await fetch('/api/scan', {
         method: 'POST',
@@ -1852,12 +2461,14 @@ HTML_TEMPLATE = r"""<!doctype html>
       }
     }
 
+    let toastTimer = null;
     function showToast(msg, isError = false) {
       const toast = document.getElementById('toast');
       toast.innerText = msg;
       toast.style.background = isError ? 'var(--danger)' : '#1e293b';
       toast.style.display = 'block';
-      setTimeout(() => { toast.style.display = 'none'; }, 5500);
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => { toast.style.display = 'none'; }, 5500);
     }
 
     function escapeHtml(s) {
@@ -1993,26 +2604,32 @@ class TriageHandler(BaseHTTPRequestHandler):
             if not item_id or not action:
                 return self.send_json({"ok": False, "message": "Missing id or action"}, 400)
 
-            needs_upgrade = False
             try:
-                if action == "collabora":
-                    ok, msg = import_item_to_collabora(item_id, self.db_path)
-                elif action == "nas":
-                    ok, msg = archive_item_to_nas(item_id, self.db_path)
-                elif action == "delete":
-                    ok, msg, needs_upgrade = delete_item_from_gdrive(item_id, self.db_path)
-                elif action == "pending":
-                    ok, msg = update_item_status(item_id, "pending", self.db_path)
-                else:
-                    ok, msg = False, f"Unknown action: {action}"
+                ok, msg, needs_upgrade = execute_item_action(str(item_id), str(action), self.db_path)
             except Exception as exc:
-                ok, msg = False, str(exc)
+                ok, msg, needs_upgrade = False, str(exc), False
+
+            conn = get_db(self.db_path)
+            updated_row = conn.execute("SELECT * FROM items WHERE id = ?", (item_id,)).fetchone()
+            item_dict = None
+            if updated_row:
+                item_dict = dict(updated_row)
+                item_dict["collabora_edit_url"] = build_collabora_edit_url(item_dict)
 
             return self.send_json({
                 "ok": ok,
                 "message": msg,
                 "needs_oauth_upgrade": needs_upgrade,
+                "item": item_dict,
             })
+
+        if path == "/api/bulk_action":
+            ids = payload.get("ids")
+            action = payload.get("action")
+            if not isinstance(ids, list) or not action:
+                return self.send_json({"ok": False, "message": "Missing ids list or action"}, 400)
+            result = execute_bulk_action(ids, str(action), self.db_path)
+            return self.send_json(result)
 
         if path == "/api/scan":
             try:
