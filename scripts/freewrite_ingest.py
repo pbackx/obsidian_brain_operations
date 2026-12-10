@@ -46,6 +46,87 @@ def compute_sha256(file_path: Path) -> str:
     return h.hexdigest()
 
 
+def strip_whitespace(text: str) -> str:
+    """Removes all whitespace characters for strict non-whitespace equivalence checks."""
+    return re.sub(r'\s+', '', text or '')
+
+
+def extract_followup_delta(prev_raw: str, raw_text: str) -> str:
+    """
+    Isolates newly appended text when a Freewrite draft is re-synced.
+    Uses a linear whitespace-insensitive prefix scan so Postbox .docx line-wrap changes
+    (e.g. `afternoon\\n?` -> `afternoon?`) return '' when no text was added, and return
+    only the newly appended trailing text when a follow-up paragraph was added.
+    """
+    if not raw_text or not raw_text.strip():
+        return ""
+    if not prev_raw or not prev_raw.strip():
+        return raw_text.strip()
+
+    if strip_whitespace(prev_raw) == strip_whitespace(raw_text):
+        return ""
+
+    # Linear two-pointer scan matching prev_raw as a whitespace-insensitive prefix of raw_text
+    i, n_prev = 0, len(prev_raw)
+    j, n_curr = 0, len(raw_text)
+    matched_prefix = True
+    while True:
+        while i < n_prev and prev_raw[i].isspace():
+            i += 1
+        if i >= n_prev:
+            break
+        while j < n_curr and raw_text[j].isspace():
+            j += 1
+        if j >= n_curr or prev_raw[i] != raw_text[j]:
+            matched_prefix = False
+            break
+        i += 1
+        j += 1
+
+    if matched_prefix:
+        return raw_text[j:].strip()
+
+    return raw_text.strip()
+
+
+def locate_existing_freewrite_note(
+    vault_dir: Path,
+    vault_subdir: str,
+    prev_rel_path: Optional[str],
+    rel_source_key: str,
+) -> Optional[Path]:
+    """
+    Finds an existing Freewrite task note even if the user or `vault_tool.py archive`
+    moved it out of `Freewrite/` into `TODO/Archive/`.
+    """
+    if prev_rel_path:
+        direct = vault_dir / prev_rel_path
+        if direct.exists():
+            return direct
+        archived_by_name = vault_dir / "TODO" / "Archive" / Path(prev_rel_path).name
+        if archived_by_name.exists():
+            return archived_by_name
+
+    # Scan Freewrite/ and TODO/Archive/ for matching `freewrite_file:` frontmatter
+    escaped_key = re.escape(rel_source_key)
+    fm_pattern = re.compile(
+        rf'^freewrite_file:\s*["\']?{escaped_key}["\']?\s*$',
+        re.MULTILINE,
+    )
+    for search_dir in (vault_dir / vault_subdir, vault_dir / "TODO" / "Archive"):
+        if not search_dir.exists() or not search_dir.is_dir():
+            continue
+        for candidate in sorted(search_dir.glob("*.md")):
+            try:
+                head = candidate.read_text(encoding='utf-8', errors='replace')[:2048]
+            except Exception:
+                continue
+            if fm_pattern.search(head):
+                return candidate
+
+    return None
+
+
 def extract_text_from_docx(file_path: Path) -> str:
     """Extracts plain text paragraphs from a .docx file using only Python stdlib."""
     paragraphs: List[str] = []
@@ -210,12 +291,14 @@ def ingest_directory(
     state = load_state(state_file)
     tracked_files: Dict[str, Any] = state.setdefault("files", {})
     results: List[Dict[str, Any]] = []
+    state_dirty = False
 
     if not source_dir.exists() or not source_dir.is_dir():
         print(f"Freewrite source directory not found or not mounted: {source_dir}", file=sys.stderr)
         return results
 
     target_base = vault_dir / vault_subdir
+    archive_dir = vault_dir / "TODO" / "Archive"
 
     for root, dirs, files in os.walk(source_dir):
         dirs[:] = [d for d in sorted(dirs) if not d.startswith('.')]
@@ -241,6 +324,23 @@ def ingest_directory(
             if not raw_text.strip():
                 continue
 
+            # Guard 1: Ignore whitespace-only / metadata-only Postbox .docx re-saves
+            if prev_entry and prev_entry.get("raw_text"):
+                if strip_whitespace(raw_text) == strip_whitespace(prev_entry["raw_text"]):
+                    if not dry_run:
+                        existing_note = locate_existing_freewrite_note(
+                            vault_dir,
+                            vault_subdir,
+                            prev_entry.get("vault_rel_path"),
+                            rel_source_key,
+                        )
+                        prev_entry["sha256"] = file_hash
+                        prev_entry["raw_text"] = raw_text
+                        if existing_note is not None:
+                            prev_entry["vault_rel_path"] = str(existing_note.relative_to(vault_dir))
+                        state_dirty = True
+                    continue
+
             mtime = datetime.fromtimestamp(fpath.stat().st_mtime)
             fname_date_match = re.match(r'^(\d{4}-\d{2}-\d{2})\b', fpath.stem)
             date_str = fname_date_match.group(1) if fname_date_match else mtime.strftime('%Y-%m-%d')
@@ -251,7 +351,34 @@ def ingest_directory(
             force_ai = bool(ai_folders and folder_slot.upper() in ai_folders)
             cleaned_body, status, priority, ai_tasks = classify_freewrite_draft(body, force_ai_task=force_ai)
 
-            if prev_entry and prev_entry.get("vault_rel_path"):
+            existing_note = locate_existing_freewrite_note(
+                vault_dir,
+                vault_subdir,
+                prev_entry.get("vault_rel_path") if prev_entry else None,
+                rel_source_key,
+            )
+
+            # Guard 2: If state was lost/reset but an identical note already exists (e.g. in TODO/Archive), skip
+            if existing_note is not None and not prev_entry:
+                existing_text_probe = existing_note.read_text(encoding='utf-8', errors='replace')
+                if strip_whitespace(cleaned_body) in strip_whitespace(existing_text_probe):
+                    if not dry_run:
+                        tracked_files[rel_source_key] = {
+                            "sha256": file_hash,
+                            "vault_rel_path": str(existing_note.relative_to(vault_dir)),
+                            "folder": folder_slot,
+                            "title": title,
+                            "ai_tasks": ai_tasks,
+                            "ingested_at": datetime.now().isoformat(timespec='seconds'),
+                            "raw_text": raw_text,
+                        }
+                        state_dirty = True
+                    continue
+
+            if existing_note is not None:
+                target_file = existing_note
+                vault_rel_path = str(target_file.relative_to(vault_dir))
+            elif prev_entry and prev_entry.get("vault_rel_path"):
                 vault_rel_path = prev_entry["vault_rel_path"]
                 target_file = vault_dir / vault_rel_path
             else:
@@ -283,50 +410,82 @@ def ingest_directory(
             )
 
             action = "created"
+            archived_source_to_remove: Optional[Path] = None
             if target_file.exists():
                 existing_content = target_file.read_text(encoding='utf-8', errors='replace')
-                if re.search(r'^status:\s*(?:completed|needs-clarification|in-progress|backlog)\b', existing_content, re.MULTILINE):
-                    action = "updated_followup"
+                if re.search(r'^status:\s*(?:completed|needs-clarification|in-progress|backlog|archived)\b', existing_content, re.MULTILINE):
                     prev_raw = prev_entry.get("raw_text", "") if prev_entry else ""
-                    new_addition = raw_text[len(prev_raw):].strip() if prev_raw and raw_text.startswith(prev_raw) else raw_text
-                    if new_addition:
-                        updated_existing = existing_content
-                        if status == "ai-queue" or AI_TAG_REGEX.search(new_addition):
-                            updated_existing = re.sub(
-                                r'^status:\s*\S+',
-                                'status: ai-queue',
-                                updated_existing,
-                                count=1,
-                                flags=re.MULTILINE,
-                            )
-                            ai_tasks = 1
+                    new_addition = extract_followup_delta(prev_raw, raw_text)
+                    if not new_addition:
+                        if not dry_run:
+                            tracked_files[rel_source_key] = {
+                                "sha256": file_hash,
+                                "vault_rel_path": vault_rel_path,
+                                "folder": folder_slot,
+                                "title": title,
+                                "ai_tasks": ai_tasks,
+                                "ingested_at": datetime.now().isoformat(timespec='seconds'),
+                                "raw_text": raw_text,
+                            }
+                            state_dirty = True
+                        continue
+
+                    action = "updated_followup"
+                    updated_existing = existing_content
+                    should_requeue = (status == "ai-queue") or bool(AI_TAG_REGEX.search(new_addition))
+                    if should_requeue:
                         updated_existing = re.sub(
-                            r'^updated:\s*\S+',
-                            f'updated: {today_str}',
+                            r'^status:\s*\S+',
+                            'status: ai-queue',
                             updated_existing,
                             count=1,
                             flags=re.MULTILINE,
                         )
-                        updated_existing = re.sub(
-                            r'^synced:\s*.*$',
-                            f'synced: {iso_ts}',
-                            updated_existing,
-                            count=1,
-                            flags=re.MULTILINE,
-                        )
-                        note_markdown = (
-                            f"{updated_existing.rstrip()}\n\n"
-                            f"## Freewrite Follow-Up ({iso_ts})\n\n"
-                            f"{new_addition}\n"
-                        )
-                    else:
-                        note_markdown = existing_content
+                        ai_tasks = 1
+                        # If the note was previously archived in TODO/Archive/, move it back to Freewrite/
+                        # so vault_tool.py scan picks up the new follow-up on the active board.
+                        try:
+                            target_file.relative_to(archive_dir)
+                            is_in_archive = True
+                        except ValueError:
+                            is_in_archive = False
+                        if is_in_archive:
+                            restored_file = target_base / target_file.name
+                            counter = 2
+                            while restored_file.exists():
+                                restored_file = target_base / f"{target_file.stem} ({counter}){target_file.suffix}"
+                                counter += 1
+                            archived_source_to_remove = target_file
+                            target_file = restored_file
+                            vault_rel_path = str(target_file.relative_to(vault_dir))
+
+                    updated_existing = re.sub(
+                        r'^updated:\s*\S+',
+                        f'updated: {today_str}',
+                        updated_existing,
+                        count=1,
+                        flags=re.MULTILINE,
+                    )
+                    updated_existing = re.sub(
+                        r'^synced:\s*.*$',
+                        f'synced: {iso_ts}',
+                        updated_existing,
+                        count=1,
+                        flags=re.MULTILINE,
+                    )
+                    note_markdown = (
+                        f"{updated_existing.rstrip()}\n\n"
+                        f"## Freewrite Follow-Up ({iso_ts})\n\n"
+                        f"{new_addition}\n"
+                    )
                 else:
                     action = "updated"
 
             if not dry_run:
                 target_file.parent.mkdir(parents=True, exist_ok=True)
                 target_file.write_text(note_markdown, encoding='utf-8')
+                if archived_source_to_remove is not None and archived_source_to_remove.exists() and archived_source_to_remove != target_file:
+                    archived_source_to_remove.unlink()
                 tracked_files[rel_source_key] = {
                     "sha256": file_hash,
                     "vault_rel_path": vault_rel_path,
@@ -336,6 +495,7 @@ def ingest_directory(
                     "ingested_at": datetime.now().isoformat(timespec='seconds'),
                     "raw_text": raw_text,
                 }
+                state_dirty = True
 
             results.append({
                 "action": action,
@@ -347,7 +507,7 @@ def ingest_directory(
                 "ai_tasks": ai_tasks,
             })
 
-    if not dry_run and results:
+    if not dry_run and (results or state_dirty):
         save_state(state_file, state)
 
     return results

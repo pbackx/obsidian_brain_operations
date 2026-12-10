@@ -213,6 +213,124 @@ class TestVaultToolAndFreewrite(unittest.TestCase):
         self.assertIn("📋", queue_svg)
         self.assertIn("🎨", queue_svg)
 
+    def test_freewrite_whitespace_resave_after_archive_does_not_duplicate(self):
+        postbox = Path(self.tmp.name) / "postbox_ws"
+        (postbox / "B").mkdir(parents=True)
+        draft_file = postbox / "B" / "2026-11-20 Sample draft.txt"
+        draft_file.write_text(
+            "Brainstorming architecture options.\nHow do we make this resilient in production\n?",
+            encoding="utf-8",
+        )
+
+        res1 = freewrite_ingest.ingest_directory(
+            source_dir=postbox,
+            vault_dir=self.vault,
+            folders_filter={"B"},
+            ai_folders={"B"},
+        )
+        self.assertEqual(len(res1), 1)
+        rel_note = res1[0]["vault_file"]
+        note_path = self.vault / rel_note
+        self.assertTrue(note_path.exists())
+
+        # Simulate agent updating dossier and user archiving it to TODO/Archive/
+        vault_tool.update_task_note(
+            self.vault,
+            rel_note,
+            new_status="archived",
+            summary_text="Completed architecture study.",
+        )
+        moved = vault_tool.archive_tasks(self.vault)
+        self.assertEqual(len(moved), 1)
+        self.assertFalse(note_path.exists())
+        archived_path = self.vault / moved[0]["to"]
+        self.assertTrue(archived_path.exists())
+
+        # Simulate Postbox re-exporting with trailing newline collapsed (`production\n?` -> `production?`)
+        draft_file.write_text(
+            "Brainstorming architecture options.\nHow do we make this resilient in production?",
+            encoding="utf-8",
+        )
+        res2 = freewrite_ingest.ingest_directory(
+            source_dir=postbox,
+            vault_dir=self.vault,
+            folders_filter={"B"},
+            ai_folders={"B"},
+        )
+        self.assertEqual(len(res2), 0)
+        self.assertFalse(note_path.exists())
+        self.assertEqual(len(vault_tool.scan_vault(self.vault)), 0)
+
+        # State file must have updated sha256 and vault_rel_path pointing to TODO/Archive/
+        state = freewrite_ingest.load_state(self.vault / "Brain_Operations" / ".freewrite_state.json")
+        entry = state["files"]["B/2026-11-20 Sample draft.txt"]
+        self.assertEqual(entry["sha256"], freewrite_ingest.compute_sha256(draft_file))
+        self.assertEqual(entry["vault_rel_path"], moved[0]["to"])
+
+        # Even if state entry is wiped, Guard 2 must avoid recreating an identical archived note
+        (self.vault / "Brain_Operations" / ".freewrite_state.json").unlink()
+        res3 = freewrite_ingest.ingest_directory(
+            source_dir=postbox,
+            vault_dir=self.vault,
+            folders_filter={"B"},
+            ai_folders={"B"},
+        )
+        self.assertEqual(len(res3), 0)
+        self.assertFalse(note_path.exists())
+
+    def test_freewrite_genuine_followup_on_archived_note_restores_to_board(self):
+        postbox = Path(self.tmp.name) / "postbox_arch_fu"
+        (postbox / "B").mkdir(parents=True)
+        draft_file = postbox / "B" / "2026-11-20 Followup draft.txt"
+        draft_file.write_text(
+            "Initial research topic.\n\nCan we prototype the parser\n?",
+            encoding="utf-8",
+        )
+
+        res1 = freewrite_ingest.ingest_directory(
+            source_dir=postbox,
+            vault_dir=self.vault,
+            folders_filter={"B"},
+            ai_folders={"B"},
+        )
+        rel_note = res1[0]["vault_file"]
+        vault_tool.update_task_note(
+            self.vault,
+            rel_note,
+            new_status="archived",
+            summary_text="Initial research done.",
+        )
+        moved = vault_tool.archive_tasks(self.vault)
+        archived_path = self.vault / moved[0]["to"]
+        self.assertTrue(archived_path.exists())
+
+        # User reopens draft on Freewrite (collapsing `\n?` -> `?`) AND appends a real follow-up paragraph
+        draft_file.write_text(
+            "Initial research topic.\n\nCan we prototype the parser?\n\nYes, build the parser module first!",
+            encoding="utf-8",
+        )
+        res2 = freewrite_ingest.ingest_directory(
+            source_dir=postbox,
+            vault_dir=self.vault,
+            folders_filter={"B"},
+            ai_folders={"B"},
+        )
+        self.assertEqual(len(res2), 1)
+        self.assertEqual(res2[0]["action"], "updated_followup")
+        self.assertEqual(res2[0]["vault_file"], rel_note)
+        self.assertFalse(archived_path.exists())
+        restored_path = self.vault / rel_note
+        self.assertTrue(restored_path.exists())
+
+        restored_text = restored_path.read_text(encoding="utf-8")
+        self.assertIn("Initial research done.", restored_text)
+        self.assertIn("## Freewrite Follow-Up", restored_text)
+        self.assertIn("Yes, build the parser module first!", restored_text)
+        # Ensure only the delta was appended into the follow-up section, not the entire draft twice
+        followup_part = restored_text.split("## Freewrite Follow-Up", 1)[1]
+        self.assertNotIn("Initial research topic.", followup_part)
+        self.assertEqual(len(vault_tool.scan_vault(self.vault)), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
