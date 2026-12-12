@@ -391,6 +391,25 @@ ARCHIVEBOX_URL="http://archivebox.example:5797" ARCHIVEBOX_API_KEY="..." \
 
 ---
 
+## Private NAS Git Repository Manager (`scripts/git_repo_tool.py`)
+
+Provides a strictly scoped CLI (`list` and `create` only — never delete or overwrite) so the nightly agent can autonomously discover existing private repositories or initialize new bare Git repositories on a Synology NAS (DSM 7 Git Server) without requiring NAS administrator access:
+
+- **Strict Guardrails:** Enforces safe repository names (`^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$`), checks for case-insensitive and `.git`-suffixed collisions before writing, initializes a hook-free bare Git skeleton (`--template=`), and verifies `git-shell` readability via `git ls-remote`.
+- **Backend Encapsulation:** Reads `NAS_GIT_*` settings from `config/settings.env` so the agent skill simply invokes `scripts/git_repo_tool.py` without coupling to underlying NAS transport details.
+
+```bash
+# List existing private repositories on the NAS
+python3 scripts/git_repo_tool.py list
+
+# Create a new private repository and configure 'origin' on a local project folder
+python3 scripts/git_repo_tool.py create my-project \
+  --description "Autonomous homelab service" \
+  --init-local "$HOME/projects/my-project"
+```
+
+---
+
 ## Repository Structure
 
 ```
@@ -407,6 +426,7 @@ brain_operations/
 │   ├── check_models.sh              # Antigravity CLI model entitlement monitor
 │   ├── check_quota.py               # Zero-token quota inspector & automatic model router
 │   ├── freewrite_ingest.py          # Freewrite Postbox (.txt/.md/.docx) -> Vault ingester
+│   ├── git_repo_tool.py             # Safe private NAS bare Git repository manager (list/create)
 │   ├── newsletter_tool.py           # Obsidian Markdown -> HTML e-mail -> draft campaign
 │   ├── run_nightly.sh               # Master execution & sync runner
 │   └── vault_tool.py                # High-speed Python vault scanner & updater
@@ -416,6 +436,7 @@ brain_operations/
 │   └── Tasks.base                   # Obsidian 1.14+ Base with Kanban & Table views
 ├── tests/
 │   ├── test_archivebox_sync.py      # Unit tests for ArchiveBox vault scanner & sync
+│   ├── test_git_repo_tool.py        # Unit tests for private NAS Git repository manager
 │   ├── test_newsletter_tool.py      # Unit tests for the Markdown -> e-mail renderer
 │   └── test_vault_and_freewrite.py  # Unit tests for vault_tool.py and freewrite_ingest.py
 ├── logs/                            # (Ignored) Timestamped execution logs

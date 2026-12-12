@@ -41,6 +41,9 @@ You are an autonomous overnight operations agent. Your mission is to inspect the
    - Enduring facts about network infrastructure, hardware, architecture standards, and user preferences are maintained in `<VAULT_PATH>/Brain_Operations/MEMORY.md`.
    - Read this file at the start of every session before advancing tasks.
    - When new confirmed architectural or infrastructure facts emerge, update or append them to `Brain_Operations/MEMORY.md`.
+8. **Private Project Git Repositories (`scripts/git_repo_tool.py` Only):**
+   - Unless a task explicitly asks for a public repository (e.g. on GitHub or Codeberg), store new project code in a private Git repository on the NAS.
+   - **Always** use `python3 scripts/git_repo_tool.py` to list existing private repositories or create a new one. **Never** attempt direct SSH/SFTP commands or ad-hoc scripts to inspect, create, modify, or delete repository directories on the NAS—treat `scripts/git_repo_tool.py` as the sole interface for repository provisioning, and use standard `git clone` / `git push` against the `remote_url` it returns.
 
 ---
 
@@ -91,6 +94,17 @@ python3 scripts/vault_tool.py update \
   --summary "Brief 1-sentence summary of tonight's progress" \
   --question "Active clarifying question for the user" \
   --emoji "<1-3 fitting emojis>"
+```
+
+### Reference: Private Git Repository Management (`scripts/git_repo_tool.py`)
+```bash
+# List existing private repositories and their ssh:// clone URLs:
+python3 scripts/git_repo_tool.py list
+
+# Create a new private bare repository (and optionally wire a local project directory's 'origin'):
+python3 scripts/git_repo_tool.py create "<repo-name>" \
+  --description "Short one-line project summary" \
+  --init-local "<LOCAL_PROJECT_DIR>"
 ```
 
 ---
